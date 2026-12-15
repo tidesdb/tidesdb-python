@@ -7,7 +7,28 @@ on:
     branches: [ "master" ]
   workflow_dispatch:
 
+env:
+  # the TidesDB release these bindings are written against
+  TIDESDB_REF: v10.3.0
+
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    name: Lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check formatting, lint and types
+        run: |
+          pip install black ruff mypy
+          black --check src tests
+          ruff check src tests
+          mypy src
+
   build-and-test:
     strategy:
       fail-fast: false
@@ -15,8 +36,13 @@ jobs:
         include:
           - os: ubuntu-latest
             name: Linux x64
+            python: '3.10'
+          - os: ubuntu-latest
+            name: Linux x64 (Python 3.13)
+            python: '3.13'
           - os: macos-latest
-            name: macOS x64
+            name: macOS arm64
+            python: '3.12'
           - os: windows-latest
             name: Windows x64
 
@@ -27,14 +53,11 @@ jobs:
       - name: Checkout tidesdb-python repo
         uses: actions/checkout@v4
         with:
-          repository: tidesdb/tidesdb-python
           path: tidesdb-python
 
-      - name: Checkout tidesdb repo
-        uses: actions/checkout@v4
-        with:
-          repository: tidesdb/tidesdb
-          path: tidesdb
+      - name: Checkout tidesdb at the pinned release
+        shell: bash
+        run: git clone --depth 1 --branch "$TIDESDB_REF" https://github.com/tidesdb/tidesdb.git tidesdb
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -53,9 +76,11 @@ jobs:
           msystem: MINGW64
           update: true
           install: >-
+            git
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-make
+            mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-zstd
             mingw-w64-x86_64-lz4
             mingw-w64-x86_64-snappy
@@ -66,8 +91,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cd tidesdb
-          cmake -S . -B build -DTIDESDB_BUILD_TESTS=OFF -DTIDESDB_WITH_SANITIZER=OFF
-          cmake --build build --config Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTIDESDB_BUILD_TESTS=OFF
+          cmake --build build
           sudo cmake --install build
           sudo ldconfig
 
@@ -75,68 +100,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           cd tidesdb
-          export HOMEBREW_PREFIX=$(brew --prefix)
           cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
             -DTIDESDB_BUILD_TESTS=OFF \
-            -DTIDESDB_WITH_SANITIZER=OFF \
-            -DCMAKE_PREFIX_PATH="${HOMEBREW_PREFIX}"
-          cmake --build build --config Release
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+          cmake --build build
           sudo cmake --install build
-
-      - name: Create CMake config files for MSYS2 packages (Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          MINGW_PREFIX_WIN=$(cygpath -m /mingw64)
-
-          mkdir -p /mingw64/lib/cmake/lz4
-          mkdir -p /mingw64/lib/cmake/zstd
-          mkdir -p /mingw64/lib/cmake/Snappy
-          mkdir -p /mingw64/lib/cmake/PThreads4W
-
-          cat > /mingw64/lib/cmake/lz4/lz4-config.cmake << EOF
-          if(NOT TARGET lz4::lz4)
-            add_library(lz4::lz4 SHARED IMPORTED)
-            set_target_properties(lz4::lz4 PROPERTIES
-              IMPORTED_LOCATION "${MINGW_PREFIX_WIN}/bin/liblz4.dll"
-              IMPORTED_IMPLIB "${MINGW_PREFIX_WIN}/lib/liblz4.dll.a"
-              INTERFACE_INCLUDE_DIRECTORIES "${MINGW_PREFIX_WIN}/include"
-            )
-          endif()
-          EOF
-
-          cat > /mingw64/lib/cmake/zstd/zstd-config.cmake << EOF
-          if(NOT TARGET zstd::libzstd_shared)
-            add_library(zstd::libzstd_shared SHARED IMPORTED)
-            set_target_properties(zstd::libzstd_shared PROPERTIES
-              IMPORTED_LOCATION "${MINGW_PREFIX_WIN}/bin/libzstd.dll"
-              IMPORTED_IMPLIB "${MINGW_PREFIX_WIN}/lib/libzstd.dll.a"
-              INTERFACE_INCLUDE_DIRECTORIES "${MINGW_PREFIX_WIN}/include"
-            )
-          endif()
-          EOF
-
-          cat > /mingw64/lib/cmake/Snappy/Snappy-config.cmake << EOF
-          if(NOT TARGET Snappy::snappy)
-            add_library(Snappy::snappy SHARED IMPORTED)
-            set_target_properties(Snappy::snappy PROPERTIES
-              IMPORTED_LOCATION "${MINGW_PREFIX_WIN}/bin/libsnappy.dll"
-              IMPORTED_IMPLIB "${MINGW_PREFIX_WIN}/lib/libsnappy.dll.a"
-              INTERFACE_INCLUDE_DIRECTORIES "${MINGW_PREFIX_WIN}/include"
-            )
-          endif()
-          EOF
-
-          cat > /mingw64/lib/cmake/PThreads4W/PThreads4W-config.cmake << EOF
-          if(NOT TARGET PThreads4W::PThreads4W)
-            add_library(PThreads4W::PThreads4W SHARED IMPORTED)
-            set_target_properties(PThreads4W::PThreads4W PROPERTIES
-              IMPORTED_LOCATION "${MINGW_PREFIX_WIN}/bin/libwinpthread-1.dll"
-              IMPORTED_IMPLIB "${MINGW_PREFIX_WIN}/lib/libpthread.dll.a"
-              INTERFACE_INCLUDE_DIRECTORIES "${MINGW_PREFIX_WIN}/include"
-            )
-          endif()
-          EOF
 
       - name: Configure and build TidesDB (Windows)
         if: runner.os == 'Windows'
@@ -146,28 +115,21 @@ jobs:
           cmake -G "MinGW Makefiles" \
             -DCMAKE_MAKE_PROGRAM=mingw32-make \
             -DCMAKE_PREFIX_PATH=/mingw64 \
-            -DTIDESDB_WITH_SANITIZER=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
             -DTIDESDB_BUILD_TESTS=OFF \
             -DBUILD_SHARED_LIBS=ON \
             -S . -B build
-          cmake --build build --config Release
+          cmake --build build
           cmake --install build --prefix /mingw64
-          cp build/libtidesdb.dll /mingw64/bin/
 
       - name: Install Python
+        if: runner.os != 'Windows'
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
 
-      - name: Run Python tests (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          cd tidesdb-python
-          pip install -e ".[dev]"
-          pytest -v
-
-      - name: Run Python tests (macOS)
-        if: runner.os == 'macOS'
+      - name: Run Python tests (Linux and macOS)
+        if: runner.os != 'Windows'
         run: |
           cd tidesdb-python
           pip install -e ".[dev]"
@@ -177,10 +139,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          export PATH="/mingw64/bin:/mingw64/lib:$PATH"
+          export PATH="/mingw64/bin:$PATH"
+          export TIDESDB_LIBRARY="$(cygpath -m /mingw64/bin/libtidesdb.dll)"
           cd tidesdb-python
           python -m venv venv
           source venv/bin/activate
-          pip install pytest pytest-cov
+          pip install pytest
           pip install -e .
-          pytest -v --no-cov
+          pytest -v -o addopts=""
