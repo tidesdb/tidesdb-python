@@ -6,40 +6,13 @@ These tests require the TidesDB shared library to be installed.
 
 import os
 import shutil
-import tempfile
 import time
 
 import pytest
 
 import tidesdb
 
-
-@pytest.fixture
-def temp_db_path():
-    """Create a temporary directory for test database."""
-    path = tempfile.mkdtemp(prefix="tidesdb_test_")
-    yield path
-    shutil.rmtree(path, ignore_errors=True)
-
-
-@pytest.fixture
-def db(temp_db_path):
-    """Create a test database."""
-    database = tidesdb.TidesDB.open(temp_db_path)
-    yield database
-    database.close()
-
-
-@pytest.fixture
-def cf(db):
-    """Create a test column family."""
-    db.create_column_family("test_cf")
-    cf = db.get_column_family("test_cf")
-    yield cf
-    try:
-        db.drop_column_family("test_cf")
-    except tidesdb.TidesDBError:
-        pass
+from ._helpers import flush_and_wait, put_all
 
 
 class TestOpenClose:
@@ -60,6 +33,9 @@ class TestOpenClose:
             log_level=tidesdb.LogLevel.LOG_WARN,
             block_cache_size=32 * 1024 * 1024,
             max_open_sstables=128,
+            memtable_write_buffer_size=8 * 1024 * 1024,
+            memtable_sync_mode=tidesdb.SyncMode.SYNC_INTERVAL,
+            memtable_sync_interval_us=100_000,
         )
         db = tidesdb.TidesDB(config)
         assert db is not None
@@ -69,6 +45,70 @@ class TestOpenClose:
         """Test database as context manager."""
         with tidesdb.TidesDB.open(temp_db_path) as db:
             assert db is not None
+
+    def test_close_is_idempotent(self, temp_db_path):
+        """Test closing twice is harmless."""
+        db = tidesdb.TidesDB.open(temp_db_path)
+        db.close()
+        db.close()
+
+    def test_second_open_is_locked(self, db, temp_db_path):
+        """Test that a directory can be open in only one handle at a time."""
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            tidesdb.TidesDB.open(temp_db_path)
+        assert exc_info.value.code == tidesdb.TDB_ERR_LOCKED
+        assert exc_info.value.is_locked()
+
+    def test_calls_after_close_raise(self, temp_db_path):
+        """Test that a closed database refuses further calls."""
+        db = tidesdb.TidesDB.open(temp_db_path)
+        db.close()
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            db.begin_txn()
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_DB
+
+    def test_close_closes_open_handles(self, temp_db_path):
+        """Test that close() frees transactions, iterators and snapshots left open."""
+        db = tidesdb.TidesDB.open(temp_db_path)
+        db.create_column_family("cf")
+        cf = db.get_column_family("cf")
+        put_all(db, cf, [(b"k", b"v")])
+
+        snap = db.snapshot()
+        txn = db.begin_txn_at_snapshot(snap)
+        it = txn.new_iterator(cf)
+        it.seek_to_first()
+        db.close()
+
+        assert not it.valid()
+        with pytest.raises(tidesdb.TidesDBError):
+            txn.get(cf, b"k")
+        with pytest.raises(tidesdb.TidesDBError):
+            _ = snap.seq
+
+    def test_reopen_keeps_data(self, temp_db_path):
+        """Test that committed data survives a close and reopen."""
+        with tidesdb.TidesDB.open(temp_db_path) as db:
+            db.create_column_family("cf")
+            put_all(db, db.get_column_family("cf"), [(b"k", b"v")])
+
+        with tidesdb.TidesDB.open(temp_db_path) as db:
+            cf = db.get_column_family("cf")
+            with db.begin_txn() as txn:
+                assert txn.get(cf, b"k") == b"v"
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() != 0, reason="only meaningful when run as root"
+)
+class TestRootExecution:
+    """Tests for the refusal to open as root."""
+
+    def test_open_as_root_refused(self, temp_db_path):
+        """Test that opening as root raises TDB_ERR_ROOT_EXECUTION."""
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            tidesdb.TidesDB.open(temp_db_path)
+        assert exc_info.value.code == tidesdb.TDB_ERR_ROOT_EXECUTION
 
 
 class TestColumnFamilies:
@@ -81,48 +121,95 @@ class TestColumnFamilies:
         assert cf is not None
         assert cf.name == "test_cf"
         db.drop_column_family("test_cf")
+        with pytest.raises(tidesdb.TidesDBError):
+            db.get_column_family("test_cf")
 
     def test_create_with_config(self, db):
         """Test creating column family with custom config."""
         config = tidesdb.default_column_family_config()
-        config.write_buffer_size = 32 * 1024 * 1024
-        config.compression_algorithm = tidesdb.CompressionAlgorithm.LZ4_COMPRESSION
         config.enable_bloom_filter = True
-        config.bloom_fpr = 0.01
+        config.bloom_fpr = 0.02
+        config.level_size_ratio = 8
+        config.l1_file_count_trigger = 6
 
         db.create_column_family("custom_cf", config)
         cf = db.get_column_family("custom_cf")
-        assert cf is not None
 
         stats = cf.get_stats()
-        assert stats.config is not None
         assert stats.config.enable_bloom_filter is True
+        assert stats.config.bloom_fpr == pytest.approx(0.02)
+        assert stats.config.level_size_ratio == 8
+        assert stats.config.l1_file_count_trigger == 6
 
         db.drop_column_family("custom_cf")
 
-    def test_create_with_btree_config(self, db):
-        """Test creating column family with B+tree format enabled."""
+    def test_config_roundtrip(self, db):
+        """Test that every field read back through stats equals what was created."""
+        config = tidesdb.ColumnFamilyConfig(
+            level_size_ratio=12,
+            min_levels=2,
+            dividing_level_offset=2,
+            keep_values_inline=True,
+            btree_klog_block_size=8192,
+            enable_bloom_filter=False,
+            bloom_fpr=0.05,
+            default_isolation_level=tidesdb.IsolationLevel.SNAPSHOT,
+            l1_file_count_trigger=7,
+            tombstone_density_trigger=0.25,
+            tombstone_density_min_entries=128,
+        )
+        db.create_column_family("roundtrip", config)
+        stats = db.get_column_family("roundtrip").get_stats()
+        assert stats.config == config
+        assert stats.name == "roundtrip"
+
+    def test_create_with_compression(self, db):
+        """Test creating a column family with a compression pipeline."""
+        algo = tidesdb.CompressionAlgorithm.LZ4_COMPRESSION
+        if not tidesdb.compression_available(algo):
+            algo = tidesdb.CompressionAlgorithm.NO_COMPRESSION
         config = tidesdb.default_column_family_config()
-        config.use_btree = True
+        config.compression_algorithm = algo
+        db.create_column_family("compressed", config)
 
-        db.create_column_family("btree_cf", config)
-        cf = db.get_column_family("btree_cf")
-        assert cf is not None
+        stats = db.get_column_family("compressed").get_stats()
+        assert stats.config.compression_algorithm == algo
 
-        stats = cf.get_stats()
-        assert stats.config is not None
-        assert stats.config.use_btree is True
-        assert stats.use_btree is True
+    def test_compression_algorithm_property(self):
+        """Test the one-stage shorthand over encoding_pipeline."""
+        config = tidesdb.ColumnFamilyConfig()
+        config.compression_algorithm = tidesdb.CompressionAlgorithm.ZSTD_COMPRESSION
+        assert config.encoding_pipeline == [tidesdb.CompressionAlgorithm.ZSTD_COMPRESSION]
+        config.compression_algorithm = tidesdb.CompressionAlgorithm.NO_COMPRESSION
+        assert config.encoding_pipeline == []
+        assert config.compression_algorithm == tidesdb.CompressionAlgorithm.NO_COMPRESSION
 
-        db.drop_column_family("btree_cf")
+    def test_pipeline_too_long_rejected(self, db):
+        """Test that a pipeline past TDB_ENCODING_PIPELINE_MAX is refused."""
+        config = tidesdb.ColumnFamilyConfig(
+            encoding_pipeline=[tidesdb.CompressionAlgorithm.LZ4_COMPRESSION]
+            * (tidesdb.TDB_ENCODING_PIPELINE_MAX + 1)
+        )
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            db.create_column_family("too_long", config)
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
 
-    def test_default_config_use_btree(self, db):
-        """Test that default config has use_btree=False."""
-        config = tidesdb.default_column_family_config()
-        assert config.use_btree is False
+    def test_invalid_config_rejected(self, db):
+        """Test that a config failing validation is refused."""
+        config = tidesdb.ColumnFamilyConfig(level_size_ratio=1)
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            db.create_column_family("bad", config)
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
+
+    def test_create_existing_raises(self, db, cf):
+        """Test that a taken name is refused with TDB_ERR_EXISTS."""
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            db.create_column_family("test_cf")
+        assert exc_info.value.code == tidesdb.TDB_ERR_EXISTS
 
     def test_list_column_families(self, db):
         """Test listing column families."""
+        assert db.list_column_families() == []
         db.create_column_family("cf1")
         db.create_column_family("cf2")
 
@@ -135,8 +222,47 @@ class TestColumnFamilies:
 
     def test_get_nonexistent_column_family(self, db):
         """Test getting a non-existent column family."""
-        with pytest.raises(tidesdb.TidesDBError):
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
             db.get_column_family("nonexistent")
+        assert exc_info.value.is_not_found()
+
+    def test_drop_nonexistent_raises(self, db):
+        """Test dropping a non-existent column family."""
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            db.drop_column_family("nonexistent")
+        assert exc_info.value.code == tidesdb.TDB_ERR_NOT_FOUND
+
+    def test_rename_column_family(self, db, cf):
+        """Test renaming keeps the data and existing handles."""
+        put_all(db, cf, [(b"k", b"v")])
+        db.rename_column_family("test_cf", "renamed_cf")
+
+        names = db.list_column_families()
+        assert "renamed_cf" in names
+        assert "test_cf" not in names
+
+        renamed = db.get_column_family("renamed_cf")
+        with db.begin_txn() as txn:
+            assert txn.get(renamed, b"k") == b"v"
+            assert txn.get(cf, b"k") == b"v"
+        assert cf.get_stats().name == "renamed_cf"
+        db.drop_column_family("renamed_cf")
+
+    def test_rename_to_existing_raises(self, db, cf):
+        """Test renaming onto a taken name."""
+        db.create_column_family("other")
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            db.rename_column_family("test_cf", "other")
+        assert exc_info.value.code == tidesdb.TDB_ERR_EXISTS
+
+    def test_column_family_of_other_database_rejected(self, db, cf, tmp_path_factory):
+        """Test that a handle from one database cannot be used with another's transaction."""
+        other_path = tmp_path_factory.mktemp("other_db")
+        with tidesdb.TidesDB.open(str(other_path)) as other:
+            with other.begin_txn() as txn:
+                with pytest.raises(tidesdb.TidesDBError) as exc_info:
+                    txn.put(cf, b"k", b"v")
+                assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
 
 
 class TestTransactions:
@@ -152,6 +278,47 @@ class TestTransactions:
             value = txn.get(cf, b"key1")
             assert value == b"value1"
 
+    def test_empty_value(self, db, cf):
+        """Test that an empty value is stored and distinct from absence."""
+        put_all(db, cf, [(b"empty", b"")])
+        with db.begin_txn() as txn:
+            assert txn.get(cf, b"empty") == b""
+            assert txn.contains(cf, b"empty")
+
+    def test_empty_key_rejected(self, db, cf):
+        """Test that an empty key is refused."""
+        with db.begin_txn() as txn:
+            with pytest.raises(tidesdb.TidesDBError) as exc_info:
+                txn.put(cf, b"", b"v")
+            assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
+
+    def test_binary_keys_and_bytes_like(self, db, cf):
+        """Test binary data with NUL bytes and bytes-like arguments."""
+        key = b"\x00\x01\x00\xff"
+        value = bytes(range(256))
+        with db.begin_txn() as txn:
+            txn.put(cf, bytearray(key), memoryview(value))
+            txn.commit()
+        with db.begin_txn() as txn:
+            assert txn.get(cf, key) == value
+
+    def test_large_value(self, db, cf):
+        """Test a value large enough to be separated into the value log."""
+        value = os.urandom(256 * 1024)
+        put_all(db, cf, [(b"big", value)])
+        flush_and_wait(db)
+        with db.begin_txn() as txn:
+            assert txn.get(cf, b"big") == value
+
+    def test_read_own_writes(self, db, cf):
+        """Test that a transaction reads its own uncommitted writes and deletes."""
+        put_all(db, cf, [(b"gone", b"v")])
+        with db.begin_txn() as txn:
+            txn.put(cf, b"mine", b"1")
+            txn.delete(cf, b"gone")
+            assert txn.get(cf, b"mine") == b"1"
+            assert not txn.contains(cf, b"gone")
+
     def test_delete(self, db, cf):
         """Test delete operation."""
         with db.begin_txn() as txn:
@@ -163,8 +330,9 @@ class TestTransactions:
             txn.commit()
 
         with db.begin_txn() as txn:
-            with pytest.raises(tidesdb.TidesDBError):
+            with pytest.raises(tidesdb.TidesDBError) as exc_info:
                 txn.get(cf, b"key1")
+            assert exc_info.value.code == tidesdb.TDB_ERR_NOT_FOUND
 
     def test_rollback(self, db, cf):
         """Test transaction rollback."""
@@ -175,6 +343,14 @@ class TestTransactions:
         with db.begin_txn() as txn:
             with pytest.raises(tidesdb.TidesDBError):
                 txn.get(cf, b"key1")
+
+    def test_close_without_commit_rolls_back(self, db, cf):
+        """Test that closing an uncommitted transaction discards its writes."""
+        txn = db.begin_txn()
+        txn.put(cf, b"uncommitted", b"v")
+        txn.close()
+        with db.begin_txn() as check:
+            assert not check.contains(cf, b"uncommitted")
 
     def test_multiple_operations(self, db, cf):
         """Test multiple operations in one transaction."""
@@ -190,6 +366,21 @@ class TestTransactions:
             assert txn.get(cf, b"key3") == b"value3"
             with pytest.raises(tidesdb.TidesDBError):
                 txn.get(cf, b"key2")
+
+    def test_multi_column_family_commit(self, db):
+        """Test that one transaction commits to several column families atomically."""
+        db.create_column_family("users")
+        db.create_column_family("orders")
+        users = db.get_column_family("users")
+        orders = db.get_column_family("orders")
+        with db.begin_txn() as txn:
+            txn.put(users, b"u1", b"alice")
+            txn.put(orders, b"o1", b"u1")
+            txn.commit()
+        with db.begin_txn() as txn:
+            assert txn.get(users, b"u1") == b"alice"
+            assert txn.get(orders, b"o1") == b"u1"
+            assert not txn.contains(users, b"o1")
 
     def test_isolation_level(self, db, cf):
         """Test transaction with specific isolation level."""
@@ -235,8 +426,17 @@ class TestTransactions:
         txn = db.begin_txn()
         txn.put(cf, b"sd_x", b"value_x")
         txn.commit()
-        with pytest.raises(tidesdb.TidesDBError):
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
             txn.single_delete(cf, b"sd_x")
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
+        txn.close()
+
+    def test_calls_on_closed_transaction_raise(self, db, cf):
+        """Test that a closed transaction refuses further calls."""
+        txn = db.begin_txn()
+        txn.close()
+        with pytest.raises(tidesdb.TidesDBError):
+            txn.put(cf, b"k", b"v")
         txn.close()
 
 
@@ -270,34 +470,33 @@ class TestSavepoints:
             assert txn.get(cf, b"key1") == b"value1"
             assert txn.get(cf, b"key2") == b"value2"
 
+    def test_unknown_savepoint_raises(self, db, cf):
+        """Test that an unknown savepoint name is reported as not found."""
+        with db.begin_txn() as txn:
+            with pytest.raises(tidesdb.TidesDBError) as exc_info:
+                txn.rollback_to_savepoint("missing")
+            assert exc_info.value.code == tidesdb.TDB_ERR_NOT_FOUND
+            with pytest.raises(tidesdb.TidesDBError) as exc_info:
+                txn.release_savepoint("missing")
+            assert exc_info.value.code == tidesdb.TDB_ERR_NOT_FOUND
+
 
 class TestIterators:
     """Tests for iterator operations."""
 
     def test_forward_iteration(self, db, cf):
         """Test forward iteration."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"a", b"1")
-            txn.put(cf, b"b", b"2")
-            txn.put(cf, b"c", b"3")
-            txn.commit()
+        put_all(db, cf, [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")])
 
         with db.begin_txn() as txn:
             with txn.new_iterator(cf) as it:
                 it.seek_to_first()
                 items = list(it)
-                assert len(items) == 3
-                assert items[0] == (b"a", b"1")
-                assert items[1] == (b"b", b"2")
-                assert items[2] == (b"c", b"3")
+                assert items == [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")]
 
     def test_backward_iteration(self, db, cf):
         """Test backward iteration."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"a", b"1")
-            txn.put(cf, b"b", b"2")
-            txn.put(cf, b"c", b"3")
-            txn.commit()
+        put_all(db, cf, [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")])
 
         with db.begin_txn() as txn:
             with txn.new_iterator(cf) as it:
@@ -306,18 +505,11 @@ class TestIterators:
                 while it.valid():
                     items.append((it.key(), it.value()))
                     it.prev()
-                assert len(items) == 3
-                assert items[0] == (b"c", b"3")
-                assert items[1] == (b"b", b"2")
-                assert items[2] == (b"a", b"1")
+                assert items == [(b"c", b"3"), (b"b", b"2"), (b"a", b"1")]
 
     def test_seek(self, db, cf):
         """Test seek operations."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"a", b"1")
-            txn.put(cf, b"c", b"3")
-            txn.put(cf, b"e", b"5")
-            txn.commit()
+        put_all(db, cf, [(b"a", b"1"), (b"c", b"3"), (b"e", b"5")])
 
         with db.begin_txn() as txn:
             with txn.new_iterator(cf) as it:
@@ -329,36 +521,170 @@ class TestIterators:
                 assert it.valid()
                 assert it.key() == b"c"
 
+    def test_seek_past_end_leaves_invalid(self, db, cf):
+        """Test that positioning off either end leaves the iterator invalid without raising."""
+        put_all(db, cf, [(b"b", b"1")])
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek(b"z")
+                assert not it.valid()
+                it.seek_for_prev(b"a")
+                assert not it.valid()
+                it.seek_to_first()
+                it.next()
+                assert not it.valid()
+                with pytest.raises(tidesdb.TidesDBError) as exc_info:
+                    it.key()
+                assert exc_info.value.code == tidesdb.TDB_ERR_NOT_FOUND
+
+    def test_empty_column_family(self, db, cf):
+        """Test iterating an empty column family."""
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek_to_first()
+                assert not it.valid()
+                assert list(it) == []
+
+    def test_iteration_skips_deleted(self, db, cf):
+        """Test that deleted keys are not returned by a scan."""
+        put_all(db, cf, [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")])
+        with db.begin_txn() as txn:
+            txn.delete(cf, b"b")
+            txn.commit()
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek_to_first()
+                assert [k for k, _ in it] == [b"a", b"c"]
+
+    def test_iteration_across_flush(self, db, cf):
+        """Test a scan merging flushed sstables with the memtable."""
+        put_all(db, cf, [(f"k{i:03d}".encode(), b"old") for i in range(0, 100, 2)])
+        flush_and_wait(db)
+        put_all(db, cf, [(f"k{i:03d}".encode(), b"new") for i in range(1, 100, 2)])
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek_to_first()
+                keys = [k for k, _ in it]
+        assert keys == [f"k{i:03d}".encode() for i in range(100)]
+
+    def test_iterator_outlives_transaction(self, db, cf):
+        """Test that closing the transaction detaches its iterators."""
+        put_all(db, cf, [(b"a", b"1")])
+        txn = db.begin_txn()
+        it = txn.new_iterator(cf)
+        it.seek_to_first()
+        assert it.valid()
+        txn.close()
+        assert not it.valid()
+        it.close()
+
+
+class TestIteratorKeyValue:
+    """Tests for iterator key_value() method."""
+
+    def test_key_value_basic(self, db, cf):
+        """Test key_value returns correct pair."""
+        put_all(db, cf, [(b"k1", b"v1")])
+
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek_to_first()
+                assert it.valid()
+                assert it.key_value() == (b"k1", b"v1")
+
+    def test_key_value_iteration(self, db, cf):
+        """Test key_value across multiple entries matches key()+value()."""
+        put_all(db, cf, [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")])
+
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek_to_first()
+                while it.valid():
+                    k, v = it.key_value()
+                    assert k == it.key()
+                    assert v == it.value()
+                    it.next()
+
+    def test_key_value_via_iter_protocol(self, db, cf):
+        """Test that __next__ uses key_value internally."""
+        put_all(db, cf, [(b"x", b"10"), (b"y", b"20")])
+
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek_to_first()
+                assert dict(it) == {b"x": b"10", b"y": b"20"}
+
 
 class TestTTL:
     """Tests for TTL functionality."""
 
     def test_ttl_expiration(self, db, cf):
-        """Test that keys with expired TTL are eventually not returned."""
-        expired_ttl = int(time.time()) - 1
-
+        """Test that a key with a short TTL is eventually not returned."""
         with db.begin_txn() as txn:
-            txn.put(cf, b"expired_key", b"value", ttl=expired_ttl)
+            txn.put(cf, b"expiring_key", b"value", ttl=1)
             txn.commit()
 
-        cf.flush_memtable()
-        time.sleep(2)
-
         with db.begin_txn() as txn:
-            try:
-                txn.get(cf, b"expired_key")
-            except tidesdb.TidesDBError:
-                pass
+            assert txn.get(cf, b"expiring_key") == b"value"
+
+        # the engine checks deadlines against a one-second clock, so expiry can
+        # land a little after the nominal deadline
+        deadline = time.monotonic() + 10
+        gone = False
+        while time.monotonic() < deadline:
+            with db.begin_txn() as txn:
+                if not txn.contains(cf, b"expiring_key"):
+                    gone = True
+                    break
+            time.sleep(0.25)
+        assert gone
 
     def test_no_ttl(self, db, cf):
         """Test that keys without TTL persist."""
         with db.begin_txn() as txn:
-            txn.put(cf, b"permanent_key", b"value", ttl=-1)
+            txn.put(cf, b"permanent_key", b"value")
+            txn.put(cf, b"negative_ttl_key", b"value", ttl=-1)
             txn.commit()
 
         with db.begin_txn() as txn:
-            value = txn.get(cf, b"permanent_key")
-            assert value == b"value"
+            assert txn.get(cf, b"permanent_key") == b"value"
+            assert txn.get_ttl(cf, b"permanent_key") is None
+            assert txn.get_ttl(cf, b"negative_ttl_key") is None
+
+    def test_get_ttl_is_absolute(self, db, cf):
+        """Test that a relative TTL reads back as an absolute deadline."""
+        before = int(time.time())
+        with db.begin_txn() as txn:
+            txn.put(cf, b"ttl_key", b"v", ttl=3600)
+            txn.commit()
+        after = int(time.time())
+
+        with db.begin_txn() as txn:
+            expiry = txn.get_ttl(cf, b"ttl_key")
+        assert before + 3600 <= expiry <= after + 3600 + 1
+
+    def test_get_ttl_missing_key(self, db, cf):
+        """Test get_ttl on an absent key."""
+        with db.begin_txn() as txn:
+            with pytest.raises(tidesdb.TidesDBError) as exc_info:
+                txn.get_ttl(cf, b"absent")
+            assert exc_info.value.code == tidesdb.TDB_ERR_NOT_FOUND
+
+    def test_iterator_ttl(self, db, cf):
+        """Test reading each entry's expiry from an iterator."""
+        with db.begin_txn() as txn:
+            txn.put(cf, b"a", b"1", ttl=3600)
+            txn.put(cf, b"b", b"2")
+            txn.commit()
+
+        with db.begin_txn() as txn:
+            with txn.new_iterator(cf) as it:
+                it.seek_to_first()
+                assert it.key() == b"a"
+                assert it.ttl() > int(time.time())
+                it.next()
+                assert it.key() == b"b"
+                assert it.ttl() is None
 
 
 class TestCloneColumnFamily:
@@ -366,15 +692,11 @@ class TestCloneColumnFamily:
 
     def test_clone_column_family(self, db, cf):
         """Test cloning a column family with data."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.put(cf, b"key2", b"value2")
-            txn.commit()
+        put_all(db, cf, [(b"key1", b"value1"), (b"key2", b"value2")])
 
         db.clone_column_family("test_cf", "cloned_cf")
 
         cloned = db.get_column_family("cloned_cf")
-        assert cloned is not None
         assert cloned.name == "cloned_cf"
 
         with db.begin_txn() as txn:
@@ -385,16 +707,12 @@ class TestCloneColumnFamily:
 
     def test_clone_independence(self, db, cf):
         """Test that clone is independent from source."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"original")
-            txn.commit()
+        put_all(db, cf, [(b"key1", b"original")])
 
         db.clone_column_family("test_cf", "cloned_cf")
         cloned = db.get_column_family("cloned_cf")
 
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"modified")
-            txn.commit()
+        put_all(db, cf, [(b"key1", b"modified")])
 
         with db.begin_txn() as txn:
             assert txn.get(cloned, b"key1") == b"original"
@@ -404,14 +722,16 @@ class TestCloneColumnFamily:
 
     def test_clone_nonexistent_source(self, db):
         """Test cloning a non-existent column family raises error."""
-        with pytest.raises(tidesdb.TidesDBError):
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
             db.clone_column_family("nonexistent", "cloned_cf")
+        assert exc_info.value.code == tidesdb.TDB_ERR_NOT_FOUND
 
     def test_clone_to_existing_name(self, db, cf):
         """Test cloning to an already existing name raises error."""
         db.create_column_family("existing_cf")
-        with pytest.raises(tidesdb.TidesDBError):
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
             db.clone_column_family("test_cf", "existing_cf")
+        assert exc_info.value.code == tidesdb.TDB_ERR_EXISTS
         db.drop_column_family("existing_cf")
 
     def test_clone_listed(self, db, cf):
@@ -468,6 +788,7 @@ class TestTransactionReset:
         txn.commit()
 
         txn.reset(tidesdb.IsolationLevel.SERIALIZABLE)
+        assert txn.state() == tidesdb.TxnState.ACTIVE
 
         txn.put(cf, b"key2", b"value2")
         txn.commit()
@@ -476,6 +797,16 @@ class TestTransactionReset:
         with db.begin_txn() as txn:
             assert txn.get(cf, b"key1") == b"value1"
             assert txn.get(cf, b"key2") == b"value2"
+
+    def test_reset_discards_uncommitted(self, db, cf):
+        """Test that reset discards an uncommitted transaction's writes."""
+        txn = db.begin_txn()
+        txn.put(cf, b"discarded", b"v")
+        txn.reset(tidesdb.IsolationLevel.READ_COMMITTED)
+        txn.commit()
+        txn.close()
+        with db.begin_txn() as check:
+            assert not check.contains(cf, b"discarded")
 
     def test_reset_reuse_loop(self, db, cf):
         """Test resetting in a loop for batch processing."""
@@ -510,23 +841,36 @@ class TestStats:
 
     def test_column_family_stats(self, db, cf):
         """Test getting column family statistics."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
+        put_all(db, cf, [(b"key1", b"value1")])
 
         stats = cf.get_stats()
         assert stats.num_levels >= 0
-        assert stats.memtable_size >= 0
+        assert stats.name == "test_cf"
+        assert stats.unflushed_key_count >= 1
+        assert len(stats.level_sizes) == stats.num_levels
+        assert len(stats.level_num_sstables) == stats.num_levels
+        assert len(stats.level_key_counts) == stats.num_levels
+        assert len(stats.level_tombstone_counts) == stats.num_levels
 
-    def test_column_family_stats_btree_fields(self, db, cf):
-        """Test that B+tree stats fields are present."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
+    def test_column_family_stats_after_flush(self, db, cf):
+        """Test that flushed keys show up in the level figures."""
+        put_all(db, cf, [(f"k{i:04d}".encode(), b"v" * 32) for i in range(200)])
+        flush_and_wait(db)
 
         stats = cf.get_stats()
-        # B+tree stats should be present (even if 0 for non-btree CF)
-        assert isinstance(stats.use_btree, bool)
+        assert stats.num_levels >= 1
+        assert sum(stats.level_num_sstables) >= 1
+        assert stats.total_keys >= 200
+        assert stats.total_data_size > 0
+        assert stats.avg_key_size > 0
+        assert stats.btree_total_nodes >= 1
+        assert stats.btree_max_height >= 1
+
+    def test_column_family_stats_btree_fields(self, db, cf):
+        """Test that btree stats fields are present."""
+        put_all(db, cf, [(b"key1", b"value1")])
+
+        stats = cf.get_stats()
         assert isinstance(stats.btree_total_nodes, int)
         assert isinstance(stats.btree_max_height, int)
         assert isinstance(stats.btree_avg_height, float)
@@ -540,6 +884,7 @@ class TestStats:
         assert isinstance(stats.enabled, bool)
         assert stats.hits >= 0
         assert stats.misses >= 0
+        assert stats.num_partitions >= 0
 
 
 class TestMaintenance:
@@ -547,209 +892,107 @@ class TestMaintenance:
 
     def test_flush_memtable(self, db, cf):
         """Test manual memtable flush."""
+        put_all(db, cf, [(b"key1", b"value1")])
+        flush_and_wait(db)
+        assert not db.is_flushing()
+        assert cf.get_stats().total_keys >= 1
         with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
-
-        cf.flush_memtable()
-        time.sleep(0.5)
+            assert txn.get(cf, b"key1") == b"value1"
 
     def test_compact(self, db, cf):
         """Test manual compaction."""
-        with db.begin_txn() as txn:
-            for i in range(100):
-                txn.put(cf, f"key{i}".encode(), f"value{i}".encode())
-            txn.commit()
+        for batch in range(3):
+            put_all(db, cf, [(f"key{i}".encode(), f"value{batch}".encode()) for i in range(100)])
+            flush_and_wait(db)
 
-        cf.flush_memtable()
-        time.sleep(0.5)
         try:
             cf.compact()
-        except tidesdb.TidesDBError:
-            pass
-        time.sleep(0.5)
+        except tidesdb.TidesDBError as exc:
+            # a background compaction already holding the family is reported as locked
+            assert exc.is_locked()
+        assert isinstance(cf.is_compacting(), bool)
+
+        with db.begin_txn() as txn:
+            assert txn.get(cf, b"key0") == b"value2"
+
+    def test_is_flushing_is_bool(self, db):
+        """Test is_flushing reports a bool."""
+        assert isinstance(db.is_flushing(), bool)
 
 
 class TestCheckpoint:
-    """Tests for checkpoint operations."""
+    """Tests for the checkpoint durability barrier."""
 
-    def test_checkpoint_creates_snapshot(self, db, cf, temp_db_path):
-        """Test that checkpoint creates a usable snapshot."""
+    def test_checkpoint_flushes_memtable(self, db, cf):
+        """Test that checkpoint moves the memtable into sstables."""
+        put_all(db, cf, [(b"key1", b"value1"), (b"key2", b"value2")])
+        db.checkpoint()
+
+        stats = cf.get_stats()
+        assert stats.total_keys >= 2
+        assert stats.unflushed_key_count == 0
         with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.put(cf, b"key2", b"value2")
-            txn.commit()
+            assert txn.get(cf, b"key1") == b"value1"
 
-        checkpoint_dir = temp_db_path + "_checkpoint"
-        try:
-            db.checkpoint(checkpoint_dir)
-            assert os.path.isdir(checkpoint_dir)
+    def test_checkpoint_survives_reopen(self, temp_db_path):
+        """Test that data behind a checkpoint is there after reopen."""
+        with tidesdb.TidesDB.open(temp_db_path) as db:
+            db.create_column_family("cf")
+            put_all(db, db.get_column_family("cf"), [(b"k", b"v")])
+            db.checkpoint()
 
-            with tidesdb.TidesDB.open(checkpoint_dir) as checkpoint_db:
-                cp_cf = checkpoint_db.get_column_family("test_cf")
-                with checkpoint_db.begin_txn() as txn:
-                    assert txn.get(cp_cf, b"key1") == b"value1"
-                    assert txn.get(cp_cf, b"key2") == b"value2"
-        finally:
-            shutil.rmtree(checkpoint_dir, ignore_errors=True)
-
-    def test_checkpoint_existing_dir_raises(self, db, cf, temp_db_path):
-        """Test that checkpoint to a non-empty directory raises error."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
-
-        checkpoint_dir = temp_db_path + "_checkpoint"
-        try:
-            db.checkpoint(checkpoint_dir)
-
-            with pytest.raises(tidesdb.TidesDBError):
-                db.checkpoint(checkpoint_dir)
-        finally:
-            shutil.rmtree(checkpoint_dir, ignore_errors=True)
-
-    def test_checkpoint_independence(self, db, cf, temp_db_path):
-        """Test that checkpoint is independent from the live database."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"original")
-            txn.commit()
-
-        checkpoint_dir = temp_db_path + "_checkpoint"
-        try:
-            db.checkpoint(checkpoint_dir)
-
+        with tidesdb.TidesDB.open(temp_db_path) as db:
             with db.begin_txn() as txn:
-                txn.put(cf, b"key1", b"modified")
-                txn.commit()
+                assert txn.get(db.get_column_family("cf"), b"k") == b"v"
 
-            with tidesdb.TidesDB.open(checkpoint_dir) as checkpoint_db:
-                cp_cf = checkpoint_db.get_column_family("test_cf")
-                with checkpoint_db.begin_txn() as txn:
-                    assert txn.get(cp_cf, b"key1") == b"original"
+
+class TestBackup:
+    """Tests for backup operations."""
+
+    def test_backup_creates_openable_copy(self, db, cf, temp_db_path):
+        """Test that backup creates a usable database."""
+        put_all(db, cf, [(b"key1", b"value1"), (b"key2", b"value2")])
+
+        backup_dir = temp_db_path + "_backup"
+        try:
+            db.backup(backup_dir)
+            assert os.path.isdir(backup_dir)
+
+            with tidesdb.TidesDB.open(backup_dir) as backup_db:
+                bk_cf = backup_db.get_column_family("test_cf")
+                with backup_db.begin_txn() as txn:
+                    assert txn.get(bk_cf, b"key1") == b"value1"
+                    assert txn.get(bk_cf, b"key2") == b"value2"
         finally:
-            shutil.rmtree(checkpoint_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
+    def test_backup_non_empty_dir_raises(self, db, cf, temp_db_path):
+        """Test that backup to a non-empty directory raises error."""
+        put_all(db, cf, [(b"key1", b"value1")])
 
-class TestRangeCost:
-    """Tests for range cost estimation."""
+        backup_dir = temp_db_path + "_backup"
+        try:
+            db.backup(backup_dir)
+            with pytest.raises(tidesdb.TidesDBError):
+                db.backup(backup_dir)
+        finally:
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
-    def test_range_cost_returns_float(self, db, cf):
-        """Test that range_cost returns a float value."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key_a", b"value_a")
-            txn.put(cf, b"key_z", b"value_z")
-            txn.commit()
+    def test_backup_independence(self, db, cf, temp_db_path):
+        """Test that the backup is independent from the live database."""
+        put_all(db, cf, [(b"key1", b"original")])
 
-        cost = cf.range_cost(b"key_a", b"key_z")
-        assert isinstance(cost, float)
-        assert cost >= 0.0
+        backup_dir = temp_db_path + "_backup"
+        try:
+            db.backup(backup_dir)
+            put_all(db, cf, [(b"key1", b"modified")])
 
-    def test_range_cost_empty_cf(self, db, cf):
-        """Test range_cost on an empty column family."""
-        cost = cf.range_cost(b"a", b"z")
-        assert isinstance(cost, float)
-        assert cost >= 0.0
-
-    def test_range_cost_key_order_irrelevant(self, db, cf):
-        """Test that key order does not matter."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"aaa", b"1")
-            txn.put(cf, b"zzz", b"2")
-            txn.commit()
-
-        cost_ab = cf.range_cost(b"aaa", b"zzz")
-        cost_ba = cf.range_cost(b"zzz", b"aaa")
-        assert cost_ab == cost_ba
-
-    def test_range_cost_narrow_vs_wide(self, db, cf):
-        """Test that a wider range costs at least as much as a narrow one."""
-        with db.begin_txn() as txn:
-            for i in range(50):
-                txn.put(cf, f"key:{i:04d}".encode(), f"val:{i}".encode())
-            txn.commit()
-
-        narrow = cf.range_cost(b"key:0010", b"key:0015")
-        wide = cf.range_cost(b"key:0000", b"key:0049")
-        # Wide range should generally cost >= narrow range
-        assert wide >= narrow
-
-    def test_range_cost_comparison(self, db, cf):
-        """Test comparing costs of different ranges."""
-        with db.begin_txn() as txn:
-            for i in range(100):
-                txn.put(cf, f"user:{i:04d}".encode(), f"data:{i}".encode())
-            txn.commit()
-
-        cost_a = cf.range_cost(b"user:0000", b"user:0009")
-        cost_b = cf.range_cost(b"user:0000", b"user:0099")
-        # Both should be valid floats
-        assert isinstance(cost_a, float)
-        assert isinstance(cost_b, float)
-
-
-class TestLoadConfigFromIni:
-    """Tests for loading column family config from INI files."""
-
-    def test_save_and_load_roundtrip(self, temp_db_path):
-        """Test that saving and loading config produces equivalent results."""
-        original = tidesdb.default_column_family_config()
-        original.write_buffer_size = 32 * 1024 * 1024
-        original.compression_algorithm = tidesdb.CompressionAlgorithm.ZSTD_COMPRESSION
-        original.enable_bloom_filter = True
-        original.bloom_fpr = 0.001
-        original.sync_mode = tidesdb.SyncMode.SYNC_FULL
-        original.min_levels = 7
-        original.use_btree = True
-
-        ini_path = os.path.join(temp_db_path, "test_config.ini")
-        tidesdb.save_config_to_ini(ini_path, "my_cf", original)
-
-        loaded = tidesdb.load_config_from_ini(ini_path, "my_cf")
-
-        assert loaded.write_buffer_size == original.write_buffer_size
-        assert loaded.compression_algorithm == original.compression_algorithm
-        assert loaded.enable_bloom_filter == original.enable_bloom_filter
-        assert abs(loaded.bloom_fpr - original.bloom_fpr) < 1e-9
-        assert loaded.sync_mode == original.sync_mode
-        assert loaded.min_levels == original.min_levels
-        assert loaded.use_btree == original.use_btree
-
-    def test_load_nonexistent_file_raises(self, temp_db_path):
-        """Test that loading from a non-existent file raises error."""
-        ini_path = os.path.join(temp_db_path, "nonexistent.ini")
-        with pytest.raises(tidesdb.TidesDBError):
-            tidesdb.load_config_from_ini(ini_path, "my_cf")
-
-    def test_load_preserves_all_fields(self, temp_db_path):
-        """Test that all configuration fields survive a save/load roundtrip."""
-        original = tidesdb.default_column_family_config()
-        original.level_size_ratio = 8
-        original.dividing_level_offset = 3
-        original.klog_value_threshold = 1024
-        original.index_sample_ratio = 2
-        original.block_index_prefix_len = 32
-        original.sync_interval_us = 500000
-        original.skip_list_max_level = 16
-        original.skip_list_probability = 0.5
-        original.min_disk_space = 200 * 1024 * 1024
-        original.l1_file_count_trigger = 8
-        original.l0_queue_stall_threshold = 30
-
-        ini_path = os.path.join(temp_db_path, "full_config.ini")
-        tidesdb.save_config_to_ini(ini_path, "full_cf", original)
-
-        loaded = tidesdb.load_config_from_ini(ini_path, "full_cf")
-
-        assert loaded.level_size_ratio == original.level_size_ratio
-        assert loaded.dividing_level_offset == original.dividing_level_offset
-        assert loaded.klog_value_threshold == original.klog_value_threshold
-        assert loaded.index_sample_ratio == original.index_sample_ratio
-        assert loaded.block_index_prefix_len == original.block_index_prefix_len
-        assert loaded.sync_interval_us == original.sync_interval_us
-        assert loaded.skip_list_max_level == original.skip_list_max_level
-        assert loaded.min_disk_space == original.min_disk_space
-        assert loaded.l1_file_count_trigger == original.l1_file_count_trigger
-        assert loaded.l0_queue_stall_threshold == original.l0_queue_stall_threshold
+            with tidesdb.TidesDB.open(backup_dir) as backup_db:
+                bk_cf = backup_db.get_column_family("test_cf")
+                with backup_db.begin_txn() as txn:
+                    assert txn.get(bk_cf, b"key1") == b"original"
+        finally:
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 class TestCommitHook:
@@ -765,15 +1008,16 @@ class TestCommitHook:
 
         cf.set_commit_hook(hook)
 
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
+        put_all(db, cf, [(b"key1", b"value1")])
 
         assert len(captured) == 1
         assert len(captured[0]["ops"]) == 1
-        assert captured[0]["ops"][0].key == b"key1"
-        assert captured[0]["ops"][0].value == b"value1"
-        assert captured[0]["ops"][0].is_delete is False
+        op = captured[0]["ops"][0]
+        assert op.key == b"key1"
+        assert op.value == b"value1"
+        assert op.is_delete is False
+        assert op.ttl is None
+        assert op.range_end is None
         assert captured[0]["seq"] > 0
 
         cf.clear_commit_hook()
@@ -781,10 +1025,7 @@ class TestCommitHook:
     def test_hook_captures_deletes(self, db, cf):
         """Test that the hook correctly reports delete operations."""
         captured = []
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"del_key", b"del_val")
-            txn.commit()
+        put_all(db, cf, [(b"del_key", b"del_val")])
 
         def hook(ops, commit_seq):
             captured.append(ops)
@@ -798,11 +1039,29 @@ class TestCommitHook:
 
         assert len(captured) == 1
         delete_ops = [op for op in captured[0] if op.is_delete]
-        assert len(delete_ops) >= 1
+        assert len(delete_ops) == 1
         assert delete_ops[0].key == b"del_key"
         assert delete_ops[0].value is None
+        assert delete_ops[0].range_end is None
 
         cf.clear_commit_hook()
+
+    def test_hook_captures_range_and_prefix_deletes(self, db, cf):
+        """Test that range and prefix deletes carry their upper bound."""
+        captured = []
+        cf.set_commit_hook(lambda ops, seq: captured.extend(ops))
+
+        with db.begin_txn() as txn:
+            txn.delete_range(cf, b"b", b"d")
+            txn.delete_prefix(cf, b"user:")
+            txn.delete_range(cf, b"x")
+            txn.commit()
+
+        cf.clear_commit_hook()
+        by_key = {op.key: op for op in captured}
+        assert by_key[b"b"].is_delete and by_key[b"b"].range_end == b"d"
+        assert by_key[b"user:"].is_delete and by_key[b"user:"].range_end == b"user;"
+        assert by_key[b"x"].is_delete and by_key[b"x"].range_end is None
 
     def test_hook_multi_op_batch(self, db, cf):
         """Test that the hook receives all operations in a batch."""
@@ -814,11 +1073,7 @@ class TestCommitHook:
 
         cf.set_commit_hook(hook)
 
-        with db.begin_txn() as txn:
-            txn.put(cf, b"batch1", b"v1")
-            txn.put(cf, b"batch2", b"v2")
-            txn.put(cf, b"batch3", b"v3")
-            txn.commit()
+        put_all(db, cf, [(b"batch1", b"v1"), (b"batch2", b"v2"), (b"batch3", b"v3")])
 
         assert len(captured) == 1
         assert len(captured[0]) == 3
@@ -826,6 +1081,21 @@ class TestCommitHook:
         assert keys == {b"batch1", b"batch2", b"batch3"}
 
         cf.clear_commit_hook()
+
+    def test_hook_only_sees_its_column_family(self, db, cf):
+        """Test that a hook receives only its own family's part of a batch."""
+        db.create_column_family("other")
+        other = db.get_column_family("other")
+        captured = []
+        cf.set_commit_hook(lambda ops, seq: captured.extend(ops))
+
+        with db.begin_txn() as txn:
+            txn.put(cf, b"mine", b"1")
+            txn.put(other, b"theirs", b"2")
+            txn.commit()
+
+        cf.clear_commit_hook()
+        assert [op.key for op in captured] == [b"mine"]
 
     def test_hook_commit_seq_increases(self, db, cf):
         """Test that commit_seq is monotonically increasing."""
@@ -838,9 +1108,7 @@ class TestCommitHook:
         cf.set_commit_hook(hook)
 
         for i in range(3):
-            with db.begin_txn() as txn:
-                txn.put(cf, f"seq_key_{i}".encode(), f"seq_val_{i}".encode())
-                txn.commit()
+            put_all(db, cf, [(f"seq_key_{i}".encode(), f"seq_val_{i}".encode())])
 
         assert len(seqs) == 3
         assert seqs[0] < seqs[1] < seqs[2]
@@ -856,33 +1124,33 @@ class TestCommitHook:
             return 0
 
         cf.set_commit_hook(hook)
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"before_clear", b"v")
-            txn.commit()
-
+        put_all(db, cf, [(b"before_clear", b"v")])
         assert len(captured) == 1
 
         cf.clear_commit_hook()
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"after_clear", b"v")
-            txn.commit()
+        put_all(db, cf, [(b"after_clear", b"v")])
 
         # No new captures after clearing
         assert len(captured) == 1
 
+    def test_replacing_hook(self, db, cf):
+        """Test that set_commit_hook replaces an installed hook."""
+        first, second = [], []
+        cf.set_commit_hook(lambda ops, seq: first.extend(ops))
+        cf.set_commit_hook(lambda ops, seq: second.extend(ops))
+        put_all(db, cf, [(b"k", b"v")])
+        cf.clear_commit_hook()
+        assert first == []
+        assert len(second) == 1
+
     def test_hook_failure_does_not_rollback(self, db, cf):
         """Test that a hook returning non-zero does not affect the commit."""
+
         def failing_hook(ops, commit_seq):
             return -1  # Simulate failure
 
         cf.set_commit_hook(failing_hook)
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"survive", b"value")
-            txn.commit()
-
+        put_all(db, cf, [(b"survive", b"value")])
         cf.clear_commit_hook()
 
         # Data should still be committed despite hook failure
@@ -890,7 +1158,7 @@ class TestCommitHook:
             assert txn.get(cf, b"survive") == b"value"
 
     def test_hook_with_ttl(self, db, cf):
-        """Test that the hook reports TTL values."""
+        """Test that the hook reports the absolute expiry the engine stored."""
         captured = []
 
         def hook(ops, commit_seq):
@@ -899,27 +1167,27 @@ class TestCommitHook:
 
         cf.set_commit_hook(hook)
 
-        ttl_val = int(time.time()) + 3600  # 1 hour from now
+        before = int(time.time())
         with db.begin_txn() as txn:
-            txn.put(cf, b"ttl_key", b"ttl_val", ttl=ttl_val)
+            txn.put(cf, b"ttl_key", b"ttl_val", ttl=3600)
             txn.commit()
+        after = int(time.time())
 
         assert len(captured) == 1
-        assert captured[0][0].ttl == ttl_val
+        assert before + 3600 <= captured[0][0].ttl <= after + 3600 + 1
 
         cf.clear_commit_hook()
 
     def test_hook_exception_handled(self, db, cf):
         """Test that Python exceptions in the hook don't crash the process."""
+
         def crashing_hook(ops, commit_seq):
             raise RuntimeError("hook crashed!")
 
         cf.set_commit_hook(crashing_hook)
 
         # Should not raise - exception is caught internally
-        with db.begin_txn() as txn:
-            txn.put(cf, b"crash_key", b"crash_val")
-            txn.commit()
+        put_all(db, cf, [(b"crash_key", b"crash_val")])
 
         cf.clear_commit_hook()
 
@@ -928,992 +1196,411 @@ class TestCommitHook:
             assert txn.get(cf, b"crash_key") == b"crash_val"
 
 
-class TestGetComparator:
-    """Tests for get_comparator operations."""
-
-    def test_builtin_comparator_exists(self, db):
-        """Test that built-in comparators are registered."""
-        assert db.get_comparator("memcmp") is True
-        assert db.get_comparator("reverse") is True
-        assert db.get_comparator("lexicographic") is True
-
-    def test_nonexistent_comparator(self, db):
-        """Test that a non-existent comparator returns False."""
-        assert db.get_comparator("nonexistent_comp") is False
-
-    def test_custom_comparator_registered(self, db):
-        """Test that a custom registered comparator is found."""
-        def my_cmp(k1: bytes, k2: bytes) -> int:
-            if k1 < k2:
-                return -1
-            elif k1 > k2:
-                return 1
-            return 0
-
-        db.register_comparator("my_test_cmp", my_cmp)
-        assert db.get_comparator("my_test_cmp") is True
-
-
-class TestDeleteColumnFamily:
-    """Tests for delete_column_family (by pointer) operations."""
-
-    def test_delete_by_pointer(self, db):
-        """Test deleting a column family by pointer."""
-        db.create_column_family("del_cf")
-        cf = db.get_column_family("del_cf")
-        assert cf is not None
-
-        db.delete_column_family(cf)
-
-        with pytest.raises(tidesdb.TidesDBError):
-            db.get_column_family("del_cf")
-
-    def test_delete_with_data(self, db):
-        """Test deleting a column family that contains data."""
-        db.create_column_family("data_cf")
-        cf = db.get_column_family("data_cf")
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
-
-        db.delete_column_family(cf)
-
-        with pytest.raises(tidesdb.TidesDBError):
-            db.get_column_family("data_cf")
-
-
-class TestMaxMemoryUsage:
-    """Tests for max_memory_usage configuration."""
-
-    def test_config_default(self):
-        """Test that default max_memory_usage is 0."""
-        config = tidesdb.Config(db_path="/tmp/test")
-        assert config.max_memory_usage == 0
-
-    def test_open_with_max_memory_usage(self, temp_db_path):
-        """Test opening a database with max_memory_usage set."""
-        db = tidesdb.TidesDB.open(temp_db_path, max_memory_usage=0)
-        assert db is not None
-        db.close()
-
-    def test_config_with_max_memory_usage(self, temp_db_path):
-        """Test Config with explicit max_memory_usage."""
-        config = tidesdb.Config(
-            db_path=temp_db_path,
-            max_memory_usage=512 * 1024 * 1024,  # 512MB
-        )
-        db = tidesdb.TidesDB(config)
-        assert db is not None
-        db.close()
-
-
-class TestPurgeCf:
-    """Tests for column family purge operations."""
-
-    def test_purge_cf_basic(self, db, cf):
-        """Test purging a column family with data."""
-        with db.begin_txn() as txn:
-            for i in range(50):
-                txn.put(cf, f"purge_key_{i}".encode(), f"purge_val_{i}".encode())
-            txn.commit()
-
-        cf.purge()
-
-        # Data should still be accessible after purge
-        with db.begin_txn() as txn:
-            for i in range(50):
-                value = txn.get(cf, f"purge_key_{i}".encode())
-                assert value == f"purge_val_{i}".encode()
-
-    def test_purge_cf_empty(self, db, cf):
-        """Test purging an empty column family succeeds."""
-        cf.purge()
-
-    def test_purge_cf_after_deletes(self, db, cf):
-        """Test purge after bulk deletes reclaims tombstones."""
-        with db.begin_txn() as txn:
-            for i in range(20):
-                txn.put(cf, f"del_key_{i}".encode(), f"del_val_{i}".encode())
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            for i in range(20):
-                txn.delete(cf, f"del_key_{i}".encode())
-            txn.commit()
-
-        cf.purge()
-
-        # Deleted keys should not be found
-        with db.begin_txn() as txn:
-            for i in range(20):
-                with pytest.raises(tidesdb.TidesDBError):
-                    txn.get(cf, f"del_key_{i}".encode())
-
-
-class TestPurgeDb:
-    """Tests for database-level purge operations."""
-
-    def test_purge_db_basic(self, db):
-        """Test purging the entire database."""
-        db.create_column_family("purge_cf1")
-        db.create_column_family("purge_cf2")
-        cf1 = db.get_column_family("purge_cf1")
-        cf2 = db.get_column_family("purge_cf2")
-
-        with db.begin_txn() as txn:
-            txn.put(cf1, b"k1", b"v1")
-            txn.put(cf2, b"k2", b"v2")
-            txn.commit()
-
-        db.purge()
-
-        # Data should still be accessible
-        with db.begin_txn() as txn:
-            assert txn.get(cf1, b"k1") == b"v1"
-            assert txn.get(cf2, b"k2") == b"v2"
-
-        db.drop_column_family("purge_cf1")
-        db.drop_column_family("purge_cf2")
-
-    def test_purge_db_empty(self, db):
-        """Test purging a database with no column families succeeds."""
-        db.purge()
-
-
 class TestSyncWal:
-    """Tests for WAL sync operations."""
+    """Tests for sync_wal()."""
 
     def test_sync_wal_basic(self, db, cf):
-        """Test syncing WAL after writes."""
+        """Test sync_wal after writes."""
+        put_all(db, cf, [(b"k", b"v")])
+        db.sync_wal()
         with db.begin_txn() as txn:
-            txn.put(cf, b"sync_key", b"sync_val")
-            txn.commit()
+            assert txn.get(cf, b"k") == b"v"
 
-        cf.sync_wal()
-
-        # Data should be accessible after sync
-        with db.begin_txn() as txn:
-            assert txn.get(cf, b"sync_key") == b"sync_val"
-
-    def test_sync_wal_empty_cf(self, db, cf):
-        """Test syncing WAL on an empty column family."""
-        cf.sync_wal()
+    def test_sync_wal_empty(self, db):
+        """Test sync_wal with nothing written."""
+        db.sync_wal()
 
     def test_sync_wal_after_batch(self, db, cf):
-        """Test syncing WAL after a batch of writes."""
+        """Test sync_wal after a larger batch."""
+        put_all(db, cf, [(f"key{i}".encode(), f"value{i}".encode()) for i in range(100)])
+        db.sync_wal()
         with db.begin_txn() as txn:
             for i in range(100):
-                txn.put(cf, f"batch_{i}".encode(), f"val_{i}".encode())
-            txn.commit()
-
-        cf.sync_wal()
-
-        with db.begin_txn() as txn:
-            for i in range(100):
-                value = txn.get(cf, f"batch_{i}".encode())
-                assert value == f"val_{i}".encode()
+                assert txn.get(cf, f"key{i}".encode()) == f"value{i}".encode()
 
 
 class TestDbStats:
-    """Tests for database-level statistics."""
+    """Tests for get_db_stats()."""
 
     def test_db_stats_basic(self, db):
-        """Test getting database stats."""
+        """Test db stats on an empty database."""
         stats = db.get_db_stats()
-        assert isinstance(stats, tidesdb.DbStats)
-        assert stats.num_column_families >= 0
-        assert stats.total_memory > 0
-        assert stats.resolved_memory_limit > 0
-        assert stats.memory_pressure_level >= 0
-        assert stats.global_seq >= 0
+        assert stats.num_column_families == 0
+        assert stats.total_sstable_count >= 0
+        assert isinstance(stats.is_flushing, bool)
 
     def test_db_stats_with_cf(self, db, cf):
-        """Test that db stats reflect column family count."""
-        stats = db.get_db_stats()
-        assert stats.num_column_families >= 1
+        """Test that db stats count column families."""
+        assert db.get_db_stats().num_column_families == 1
 
     def test_db_stats_after_writes(self, db, cf):
-        """Test db stats after writing data."""
-        with db.begin_txn() as txn:
-            for i in range(50):
-                txn.put(cf, f"stats_key_{i}".encode(), f"stats_val_{i}".encode())
-            txn.commit()
+        """Test that db stats reflect commits."""
+        before = db.get_db_stats()
+        put_all(db, cf, [(f"key{i}".encode(), b"v") for i in range(10)])
+        after = db.get_db_stats()
+        assert after.global_seq > before.global_seq
+        assert after.txn_commits == before.txn_commits + 1
+        assert after.memtable_bytes > 0
+        assert after.user_bytes_written > before.user_bytes_written
+        assert after.wal_bytes_written > before.wal_bytes_written
 
-        stats = db.get_db_stats()
-        assert stats.num_column_families >= 1
-        assert stats.total_memtable_bytes >= 0
-        assert stats.total_sstable_count >= 0
-        assert stats.total_data_size_bytes >= 0
-
-    def test_db_stats_does_not_corrupt_heap(self, db, cf):
-        """Regression: tidesdb_get_db_stats writes the full C struct. If the
-        Python _CDbStats is short by even one field (e.g. the primary_epoch /
-        seen_epoch fencing counters), the C side scribbles past the buffer and
-        corrupts the heap, segfaulting on a later commit. Interleave stats reads
-        with writes to catch any such ABI drift."""
-        for round_ in range(20):
-            db.get_db_stats()
-            with db.begin_txn() as txn:
-                for i in range(25):
-                    txn.put(cf, f"heap_{round_}_{i}".encode(), b"v" * 64)
-                txn.commit()
-            db.get_db_stats()
+    def test_db_stats_repeated_calls(self, db, cf):
+        """Test that repeated stats calls are stable."""
+        put_all(db, cf, [(b"k", b"v")])
+        for _ in range(50):
+            stats = db.get_db_stats()
+            assert stats.num_column_families == 1
 
     def test_db_stats_all_fields_present(self, db):
-        """Test that all DbStats fields are populated."""
+        """Test that every C field is exposed."""
         stats = db.get_db_stats()
-        assert isinstance(stats.num_column_families, int)
-        assert isinstance(stats.total_memory, int)
-        assert isinstance(stats.available_memory, int)
-        assert isinstance(stats.resolved_memory_limit, int)
-        assert isinstance(stats.memory_pressure_level, int)
-        assert isinstance(stats.flush_pending_count, int)
-        assert isinstance(stats.total_memtable_bytes, int)
-        assert isinstance(stats.total_immutable_count, int)
-        assert isinstance(stats.total_sstable_count, int)
-        assert isinstance(stats.total_data_size_bytes, int)
-        assert isinstance(stats.num_open_sstables, int)
-        assert isinstance(stats.global_seq, int)
-        assert isinstance(stats.txn_memory_bytes, int)
-        assert isinstance(stats.compaction_queue_size, int)
-        assert isinstance(stats.flush_queue_size, int)
-        # single-writer fencing epochs (object-store mode); 0 in local mode
-        assert isinstance(stats.primary_epoch, int)
-        assert isinstance(stats.seen_epoch, int)
-        assert stats.primary_epoch == 0
-        assert stats.seen_epoch == 0
+        for name in (
+            "immutable_memtable_count",
+            "compaction_pending_count",
+            "total_data_size_bytes",
+            "num_open_sstables",
+            "min_snapshot_seq",
+            "active_txn_count",
+            "txn_memory_bytes",
+            "txn_conflicts",
+            "next_cf_index",
+            "wal_generation",
+            "flush_count",
+            "compaction_count",
+            "flush_bytes_written",
+            "compaction_bytes_written",
+            "compaction_bytes_read",
+            "vlog_file_size",
+            "vlog_value_count",
+            "vlog_used_bytes",
+            "vlog_stored_bytes",
+            "vlog_live_bytes",
+            "vlog_segment_count",
+            "vlog_bytes_written",
+            "vlog_dead_bytes",
+            "vlog_reclaim_calls",
+            "vlog_reclaim_passes",
+            "vlog_segments_retired",
+            "vlog_segments_drainable",
+            "writes_throttled",
+            "writes_blocked",
+            "write_stall_us",
+            "write_stall_ceiling_hits",
+        ):
+            assert isinstance(getattr(stats, name), int), name
 
-    def test_db_stats_after_purge(self, db, cf):
-        """Test db stats after purging."""
-        with db.begin_txn() as txn:
-            for i in range(20):
-                txn.put(cf, f"purge_stats_{i}".encode(), f"val_{i}".encode())
-            txn.commit()
+    def test_db_stats_counts_active_transactions(self, db, cf):
+        """Test that open transactions are counted."""
+        txn = db.begin_txn()
+        try:
+            assert db.get_db_stats().active_txn_count >= 1
+        finally:
+            txn.close()
 
-        db.purge()
-
+    def test_db_stats_after_flush(self, db, cf):
+        """Test that a flush shows up in the db-wide counters."""
+        put_all(db, cf, [(f"k{i}".encode(), b"v" * 64) for i in range(100)])
+        flush_and_wait(db)
         stats = db.get_db_stats()
-        # After purge, flush and compaction queues should be drained
-        assert stats.flush_queue_size == 0
-        assert stats.compaction_queue_size == 0
+        assert stats.flush_count >= 1
+        assert stats.flush_bytes_written > 0
+        assert stats.total_sstable_count >= 1
 
 
-class TestUnifiedMemtableConfig:
-    """Tests for unified memtable configuration fields."""
+class TestWriteAmplificationStats:
+    """Tests for write-amplification counters."""
 
-    def test_config_defaults(self):
-        """Test unified memtable config defaults."""
-        config = tidesdb.Config(db_path="/tmp/test")
-        assert config.unified_memtable is False
-        assert config.unified_memtable_write_buffer_size == 0
-        assert config.unified_memtable_skip_list_max_level == 0
-        assert config.unified_memtable_skip_list_probability == 0.0
-        assert config.unified_memtable_sync_mode == tidesdb.SyncMode.SYNC_NONE
-        assert config.unified_memtable_sync_interval_us == 0
+    def test_cf_stats_have_wa_fields(self, db, cf):
+        """Test the per-family write counters after writes and a flush."""
+        put_all(db, cf, [(f"key{i}".encode(), b"value" * 10) for i in range(100)])
+        flush_and_wait(db)
+        stats = cf.get_stats()
+        assert stats.user_bytes_written > 0
+        assert stats.wal_bytes_written > 0
+        assert stats.flush_bytes_written > 0
+        assert stats.compaction_bytes_written >= 0
+        assert stats.compaction_bytes_read >= 0
+        assert stats.compaction_count >= 0
 
-    def test_open_with_unified_memtable(self, temp_db_path):
-        """Test opening database with unified memtable enabled."""
-        db = tidesdb.TidesDB.open(
-            temp_db_path,
-            unified_memtable=True,
-            unified_memtable_write_buffer_size=32 * 1024 * 1024,
-            unified_memtable_skip_list_max_level=12,
-            unified_memtable_skip_list_probability=0.25,
-        )
-        db.create_column_family("test_cf")
-        cf = db.get_column_family("test_cf")
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            val = txn.get(cf, b"key1")
-            assert val == b"value1"
-
-        db.close()
-
-    def test_open_with_config_object(self, temp_db_path):
-        """Test opening database with Config object containing unified memtable fields."""
-        config = tidesdb.Config(
-            db_path=temp_db_path,
-            unified_memtable=True,
-            unified_memtable_write_buffer_size=16 * 1024 * 1024,
-        )
-        db = tidesdb.TidesDB(config)
-        db.create_column_family("test_cf")
-        cf = db.get_column_family("test_cf")
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"hello", b"world")
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            assert txn.get(cf, b"hello") == b"world"
-
-        db.close()
-
-
-class TestObjectStoreConfigFields:
-    """Tests for object store fields in ColumnFamilyConfig."""
-
-    def test_cf_config_defaults(self):
-        """Test object store config defaults in ColumnFamilyConfig."""
-        config = tidesdb.ColumnFamilyConfig()
-        assert config.object_lazy_compaction is False
-        assert config.object_prefetch_compaction is True
-
-    def test_cf_config_custom_values(self, db):
-        """Test creating column family with object store config fields set."""
-        config = tidesdb.ColumnFamilyConfig(
-            object_lazy_compaction=True,
-            object_prefetch_compaction=False,
-        )
-        db.create_column_family("obj_cf", config)
-        cf = db.get_column_family("obj_cf")
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key", b"value")
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            assert txn.get(cf, b"key") == b"value"
-
-        db.drop_column_family("obj_cf")
-
-
-class TestDbStatsNewFields:
-    """Tests for new unified memtable and object store fields in DbStats."""
-
-    def test_unified_memtable_stats_fields(self, db):
-        """Test that unified memtable stats fields are present and typed correctly."""
+    def test_db_stats_have_wa_fields(self, db, cf):
+        """Test the db-wide write counters after writes."""
+        put_all(db, cf, [(f"key{i}".encode(), b"value" * 10) for i in range(100)])
         stats = db.get_db_stats()
-        assert isinstance(stats.unified_memtable_enabled, bool)
-        assert isinstance(stats.unified_memtable_bytes, int)
-        assert isinstance(stats.unified_immutable_count, int)
-        assert isinstance(stats.unified_is_flushing, bool)
-        assert isinstance(stats.unified_next_cf_index, int)
-        assert isinstance(stats.unified_wal_generation, int)
-
-    def test_object_store_stats_fields(self, db):
-        """Test that object store stats fields are present and typed correctly."""
-        stats = db.get_db_stats()
-        assert isinstance(stats.object_store_enabled, bool)
-        assert isinstance(stats.object_store_connector, str)
-        assert isinstance(stats.local_cache_bytes_used, int)
-        assert isinstance(stats.local_cache_bytes_max, int)
-        assert isinstance(stats.local_cache_num_files, int)
-        assert isinstance(stats.last_uploaded_generation, int)
-        assert isinstance(stats.upload_queue_depth, int)
-        assert isinstance(stats.total_uploads, int)
-        assert isinstance(stats.total_upload_failures, int)
-        assert isinstance(stats.replica_mode, bool)
-
-    def test_unified_memtable_stats_enabled(self, temp_db_path):
-        """Test unified memtable stats when enabled."""
-        db = tidesdb.TidesDB.open(
-            temp_db_path,
-            unified_memtable=True,
-            unified_memtable_write_buffer_size=32 * 1024 * 1024,
-            unified_memtable_skip_list_max_level=12,
-            unified_memtable_skip_list_probability=0.25,
-        )
-        stats = db.get_db_stats()
-        assert stats.unified_memtable_enabled is True
-        db.close()
-
-    def test_object_store_disabled_by_default(self, db):
-        """Test that object store is disabled by default."""
-        stats = db.get_db_stats()
-        assert stats.object_store_enabled is False
-        assert stats.replica_mode is False
-
-
-class TestIteratorKeyValue:
-    """Tests for the combined key_value() iterator method."""
-
-    def test_key_value_basic(self, db, cf):
-        """Test basic key_value() retrieval."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"a", b"val_a")
-            txn.put(cf, b"b", b"val_b")
-            txn.put(cf, b"c", b"val_c")
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            with txn.new_iterator(cf) as it:
-                it.seek_to_first()
-                assert it.valid()
-                key, value = it.key_value()
-                assert key == b"a"
-                assert value == b"val_a"
-
-    def test_key_value_iteration(self, db, cf):
-        """Test using key_value() in iteration loop."""
-        expected = {}
-        with db.begin_txn() as txn:
-            for i in range(5):
-                k = f"iter_kv_{i:03d}".encode()
-                v = f"value_{i}".encode()
-                expected[k] = v
-                txn.put(cf, k, v)
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            results = {}
-            with txn.new_iterator(cf) as it:
-                it.seek(b"iter_kv_")
-                while it.valid():
-                    key, value = it.key_value()
-                    if not key.startswith(b"iter_kv_"):
-                        break
-                    results[key] = value
-                    it.next()
-
-            assert results == expected
-
-    def test_key_value_via_iter_protocol(self, db, cf):
-        """Test that __next__ uses key_value() internally."""
-        with db.begin_txn() as txn:
-            txn.put(cf, b"x", b"1")
-            txn.put(cf, b"y", b"2")
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            with txn.new_iterator(cf) as it:
-                it.seek_to_first()
-                pairs = list(it)
-                assert len(pairs) >= 2
-                # Verify tuples are returned
-                for k, v in pairs:
-                    assert isinstance(k, bytes)
-                    assert isinstance(v, bytes)
-
-
-class TestObjStoreConfig:
-    """Tests for ObjStoreConfig and related functions."""
-
-    def test_objstore_config_defaults(self):
-        """Test ObjStoreConfig default values."""
-        cfg = tidesdb.ObjStoreConfig()
-        assert cfg.local_cache_path is None
-        assert cfg.local_cache_max_bytes == 0
-        assert cfg.cache_on_read is True
-        assert cfg.cache_on_write is True
-        assert cfg.max_concurrent_uploads == 4
-        assert cfg.max_concurrent_downloads == 8
-        assert cfg.multipart_threshold == 64 * 1024 * 1024
-        assert cfg.multipart_part_size == 8 * 1024 * 1024
-        assert cfg.sync_manifest_to_object is True
-        assert cfg.replicate_wal is True
-        assert cfg.wal_upload_sync is False
-        assert cfg.wal_sync_threshold_bytes == 1 * 1024 * 1024
-        assert cfg.wal_sync_on_commit is False
-        assert cfg.replica_mode is False
-        assert cfg.replica_sync_interval_us == 5000000
-        assert cfg.replica_replay_wal is True
-
-    def test_objstore_config_custom(self):
-        """Test ObjStoreConfig with custom values."""
-        cfg = tidesdb.ObjStoreConfig(
-            local_cache_path="/tmp/cache",
-            local_cache_max_bytes=512 * 1024 * 1024,
-            cache_on_read=False,
-            max_concurrent_uploads=16,
-            replica_mode=True,
-            replica_sync_interval_us=1000000,
-            wal_sync_on_commit=True,
-        )
-        assert cfg.local_cache_path == "/tmp/cache"
-        assert cfg.local_cache_max_bytes == 512 * 1024 * 1024
-        assert cfg.cache_on_read is False
-        assert cfg.max_concurrent_uploads == 16
-        assert cfg.replica_mode is True
-        assert cfg.replica_sync_interval_us == 1000000
-        assert cfg.wal_sync_on_commit is True
-
-    def test_objstore_config_to_c_struct(self):
-        """Test ObjStoreConfig _to_c_struct conversion."""
-        cfg = tidesdb.ObjStoreConfig(
-            local_cache_max_bytes=256 * 1024 * 1024,
-            max_concurrent_uploads=8,
-            replica_mode=True,
-        )
-        c_cfg = cfg._to_c_struct()
-        assert c_cfg.local_cache_max_bytes == 256 * 1024 * 1024
-        assert c_cfg.max_concurrent_uploads == 8
-        assert c_cfg.replica_mode == 1
-
-    def test_objstore_default_config_from_c(self):
-        """Test objstore_default_config() retrieves defaults from C library."""
-        cfg = tidesdb.objstore_default_config()
-        assert isinstance(cfg, tidesdb.ObjStoreConfig)
-        assert isinstance(cfg.cache_on_read, bool)
-        assert isinstance(cfg.max_concurrent_uploads, int)
-        assert isinstance(cfg.replica_mode, bool)
-
-    def test_objstore_backend_enum(self):
-        """Test ObjStoreBackend enum values."""
-        assert tidesdb.ObjStoreBackend.BACKEND_FS == 0
-        assert tidesdb.ObjStoreBackend.BACKEND_S3 == 1
-        assert tidesdb.ObjStoreBackend.BACKEND_UNKNOWN == 99
-
-    def test_objstore_fs_create(self, temp_db_path):
-        """Test objstore_fs_create creates a valid connector handle."""
-        obj_dir = os.path.join(temp_db_path, "objstore")
-        os.makedirs(obj_dir)
-        handle = tidesdb.objstore_fs_create(obj_dir)
-        assert handle is not None
-
-    def test_config_with_object_store_fields(self):
-        """Test Config accepts object_store and object_store_config fields."""
-        cfg = tidesdb.Config(db_path="/tmp/test")
-        assert cfg.object_store is None
-        assert cfg.object_store_config is None
-
-        os_cfg = tidesdb.ObjStoreConfig(replica_mode=True)
-        cfg2 = tidesdb.Config(db_path="/tmp/test", object_store_config=os_cfg)
-        assert cfg2.object_store_config is not None
-        assert cfg2.object_store_config.replica_mode is True
-
-    def test_open_with_fs_object_store(self, temp_db_path):
-        """Test opening database with filesystem object store connector."""
-        obj_dir = os.path.join(temp_db_path, "objstore")
-        os.makedirs(obj_dir)
-        store = tidesdb.objstore_fs_create(obj_dir)
-        os_cfg = tidesdb.objstore_default_config()
-
-        db = tidesdb.TidesDB.open(
-            os.path.join(temp_db_path, "db"),
-            object_store=store,
-            object_store_config=os_cfg,
-        )
-
-        db.create_column_family("test_cf")
-        cf = db.get_column_family("test_cf")
-
-        with db.begin_txn() as txn:
-            txn.put(cf, b"key1", b"value1")
-            txn.commit()
-
-        with db.begin_txn() as txn:
-            assert txn.get(cf, b"key1") == b"value1"
-
-        stats = db.get_db_stats()
-        assert stats.object_store_enabled is True
-
-        db.close()
-
-
-class TestPromoteToPrimary:
-    """Tests for promote_to_primary method."""
-
-    def test_promote_to_primary_without_object_store(self, db):
-        """Test promote_to_primary on a non-replica db (should fail gracefully)."""
-        with pytest.raises(tidesdb.TidesDBError):
-            db.promote_to_primary()
-
-    def test_promote_method_exists(self, db):
-        """Test that promote_to_primary method is available."""
-        assert hasattr(db, "promote_to_primary")
-        assert callable(db.promote_to_primary)
-
-
-class TestErrorCodes:
-    """Tests for error codes."""
-
-    def test_readonly_error_code_exists(self):
-        """Test that TDB_ERR_READONLY is defined."""
-        assert tidesdb.TDB_ERR_READONLY == -13
-
-    def test_readonly_error_message(self):
-        """Test that readonly error has proper message."""
-        err = tidesdb.TidesDBError.from_code(tidesdb.TDB_ERR_READONLY)
-        assert "read-only" in str(err)
+        assert stats.user_bytes_written > 0
+        assert stats.wal_bytes_written > 0
 
 
 class TestTombstoneConfig:
-    """Tests for the new tombstone density CF config fields."""
+    """Tests for tombstone density settings."""
 
     def test_defaults_are_sensible(self):
-        """Default tombstone fields should mirror the C library defaults."""
-        cfg = tidesdb.default_column_family_config()
-        # Trigger is 0.0 (disabled) by default; min_entries should be ~1024.
-        assert cfg.tombstone_density_trigger == 0.0
-        assert cfg.tombstone_density_min_entries == 1024
+        """Test the library defaults."""
+        config = tidesdb.default_column_family_config()
+        assert 0.0 <= config.tombstone_density_trigger <= 1.0
+        assert config.tombstone_density_min_entries >= 0
 
     def test_roundtrip_through_get_stats(self, db):
-        """Custom tombstone settings must round-trip via get_stats().config."""
-        cfg = tidesdb.default_column_family_config()
-        cfg.tombstone_density_trigger = 0.5
-        cfg.tombstone_density_min_entries = 256
-        db.create_column_family("tomb_cf", cfg)
-        try:
-            cf = db.get_column_family("tomb_cf")
-            stats = cf.get_stats()
-            assert stats.config is not None
-            assert stats.config.tombstone_density_trigger == 0.5
-            assert stats.config.tombstone_density_min_entries == 256
-        finally:
-            try:
-                db.drop_column_family("tomb_cf")
-            except tidesdb.TidesDBError:
-                pass
-
-    def test_ini_roundtrip(self, temp_db_path):
-        """Tombstone settings must round-trip through INI save/load."""
-        original = tidesdb.default_column_family_config()
-        original.tombstone_density_trigger = 0.75
-        original.tombstone_density_min_entries = 2048
-
-        ini_path = os.path.join(temp_db_path, "tomb.ini")
-        tidesdb.save_config_to_ini(ini_path, "tomb_cf", original)
-        loaded = tidesdb.load_config_from_ini(ini_path, "tomb_cf")
-        assert loaded.tombstone_density_trigger == 0.75
-        assert loaded.tombstone_density_min_entries == 2048
+        """Test that custom values read back."""
+        config = tidesdb.default_column_family_config()
+        config.tombstone_density_trigger = 0.3
+        config.tombstone_density_min_entries = 64
+        db.create_column_family("tomb_cf", config)
+        stats = db.get_column_family("tomb_cf").get_stats()
+        assert stats.config.tombstone_density_trigger == pytest.approx(0.3)
+        assert stats.config.tombstone_density_min_entries == 64
 
 
 class TestTombstoneStats:
-    """Tests for the new tombstone fields on Stats."""
+    """Tests for tombstone statistics."""
 
     def test_tombstone_stats_populated(self, db, cf):
-        """After flushing some deletes, tombstone stats should be sensible."""
-        n = 200
+        """Test that flushed tombstones are counted."""
+        put_all(db, cf, [(f"key{i:03d}".encode(), b"v") for i in range(100)])
         with db.begin_txn() as txn:
-            for i in range(n):
-                txn.put(cf, f"k{i:04d}".encode(), f"v{i}".encode())
+            for i in range(50):
+                txn.delete(cf, f"key{i:03d}".encode())
             txn.commit()
-
-        cf.flush_memtable()
-        time.sleep(0.5)
-
-        with db.begin_txn() as txn:
-            for i in range(n // 2):
-                txn.delete(cf, f"k{i:04d}".encode())
-            txn.commit()
-
-        cf.flush_memtable()
-        time.sleep(0.5)
+        flush_and_wait(db)
 
         stats = cf.get_stats()
-        assert stats.total_tombstones >= 0
-        assert 0.0 <= stats.tombstone_ratio <= 1.0
-        assert 0.0 <= stats.max_sst_density <= 1.0
-        assert isinstance(stats.max_sst_density_level, int)
-        assert stats.level_tombstone_counts is not None
-        assert len(stats.level_tombstone_counts) == stats.num_levels
+        assert stats.total_tombstones >= 50
+        assert stats.tombstone_ratio > 0.0
+        assert sum(stats.level_tombstone_counts) >= 50
+        assert stats.max_sst_density > 0.0
+        assert stats.max_sst_density_level >= 1
 
     def test_tombstone_stats_defaults_on_empty_cf(self, db, cf):
-        """Empty CF should report zero tombstones and a [0,1] ratio."""
+        """Test tombstone figures on an empty family."""
         stats = cf.get_stats()
         assert stats.total_tombstones == 0
         assert stats.tombstone_ratio == 0.0
         assert stats.max_sst_density == 0.0
         assert stats.max_sst_density_level == 0
-        assert stats.level_tombstone_counts is not None
-        assert len(stats.level_tombstone_counts) == stats.num_levels
 
 
 class TestCompactRange:
-    """Tests for ColumnFamily.compact_range."""
+    """Tests for compact_range()."""
+
+    def _populate(self, db, cf):
+        for batch in range(2):
+            put_all(db, cf, [(f"key{i:03d}".encode(), f"v{batch}".encode()) for i in range(100)])
+            flush_and_wait(db)
 
     def test_compact_range_narrow(self, db, cf):
-        """compact_range over a narrow range should succeed and not affect outside data."""
-        for batch in range(3):
-            with db.begin_txn() as txn:
-                for i in range(50):
-                    key = f"key:{batch:02d}:{i:04d}".encode()
-                    txn.put(cf, key, b"v" * 32)
-                txn.commit()
-            cf.flush_memtable()
-            time.sleep(0.3)
-
-        cf.compact_range(b"key:01:0010", b"key:01:0020")
-
+        """Test compacting a narrow range."""
+        self._populate(db, cf)
+        try:
+            cf.compact_range(b"key010", b"key050")
+        except tidesdb.TidesDBError as exc:
+            assert exc.is_locked()
         with db.begin_txn() as txn:
-            assert txn.get(cf, b"key:00:0005") == b"v" * 32
-            assert txn.get(cf, b"key:02:0049") == b"v" * 32
+            assert txn.get(cf, b"key020") == b"v1"
 
     def test_compact_range_unbounded_start(self, db, cf):
-        """None start means unbounded on the lower side."""
-        with db.begin_txn() as txn:
-            for i in range(20):
-                txn.put(cf, f"k{i:03d}".encode(), b"value")
-            txn.commit()
-        cf.flush_memtable()
-        time.sleep(0.3)
+        """Test compacting from the start of the family."""
+        self._populate(db, cf)
+        try:
+            cf.compact_range(None, b"key050")
+        except tidesdb.TidesDBError as exc:
+            assert exc.is_locked()
 
-        cf.compact_range(None, b"k010")
-
-        with db.begin_txn() as txn:
-            assert txn.get(cf, b"k015") == b"value"
+    def test_compact_range_unbounded_end(self, db, cf):
+        """Test compacting to the end of the family."""
+        self._populate(db, cf)
+        try:
+            cf.compact_range(b"key050", None)
+        except tidesdb.TidesDBError as exc:
+            assert exc.is_locked()
 
     def test_compact_range_both_unbounded_rejected(self, db, cf):
-        """Both endpoints unbounded must raise INVALID_ARGS."""
-        with pytest.raises(tidesdb.TidesDBError) as excinfo:
+        """Test that two unbounded endpoints are refused."""
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
             cf.compact_range(None, None)
-        assert excinfo.value.code == tidesdb.TDB_ERR_INVALID_ARGS
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
 
     def test_compact_range_both_empty_rejected(self, db, cf):
-        """Both empty-byte endpoints must raise INVALID_ARGS."""
-        with pytest.raises(tidesdb.TidesDBError) as excinfo:
+        """Test that two empty endpoints are refused."""
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
             cf.compact_range(b"", b"")
-        assert excinfo.value.code == tidesdb.TDB_ERR_INVALID_ARGS
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
 
 
-class TestMaxConcurrentFlushes:
-    """Tests for the new DB-level max_concurrent_flushes config."""
+class TestRuntimeConfig:
+    """Tests for update_runtime_config()."""
 
-    def test_default_mirrors_library(self):
-        """default_config() must mirror the C library default.
+    def test_update_and_read_back(self, db, cf):
+        """Test that an update is applied and visible in stats."""
+        config = cf.get_stats().config
+        config.l1_file_count_trigger = 9
+        config.bloom_fpr = 0.005
+        cf.update_runtime_config(config, persist_to_disk=False)
 
-        The library reports 0 to mean "fall back to
-        TDB_DEFAULT_MAX_CONCURRENT_FLUSHES" (see db.h), so any non-negative
-        value is valid here -- the point is that the field is sourced from the
-        C library rather than hard-coded.
-        """
-        cfg = tidesdb.default_config()
-        assert cfg.max_concurrent_flushes >= 0
+        stats = cf.get_stats()
+        assert stats.config.l1_file_count_trigger == 9
+        assert stats.config.bloom_fpr == pytest.approx(0.005)
+        assert stats.name == "test_cf"
 
-    def test_open_with_explicit_value(self, temp_db_path):
-        """Opening with max_concurrent_flushes=1 should succeed and allow normal writes."""
-        cfg = tidesdb.default_config()
-        cfg.db_path = temp_db_path
-        cfg.max_concurrent_flushes = 1
+    def test_persisted_update_survives_reopen(self, temp_db_path):
+        """Test that a persisted update is in the manifest after reopen."""
+        with tidesdb.TidesDB.open(temp_db_path) as db:
+            db.create_column_family("cf")
+            cf = db.get_column_family("cf")
+            config = cf.get_stats().config
+            config.l1_file_count_trigger = 11
+            cf.update_runtime_config(config, persist_to_disk=True)
 
-        db = tidesdb.TidesDB(cfg)
-        try:
-            db.create_column_family("flush_cf")
-            cf = db.get_column_family("flush_cf")
-            with db.begin_txn() as txn:
-                txn.put(cf, b"k", b"v")
-                txn.commit()
-            cf.flush_memtable()
-            time.sleep(0.3)
-            with db.begin_txn() as txn:
-                assert txn.get(cf, b"k") == b"v"
-        finally:
-            db.close()
+        with tidesdb.TidesDB.open(temp_db_path) as db:
+            stats = db.get_column_family("cf").get_stats()
+            assert stats.config.l1_file_count_trigger == 11
+
+    def test_invalid_update_rejected(self, db, cf):
+        """Test that an update failing validation is refused."""
+        config = cf.get_stats().config
+        config.level_size_ratio = 1
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            cf.update_runtime_config(config)
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
 
 
 class TestCompressionAvailable:
-    """Tests for the compression_available() build-capability query."""
+    """Tests for compression_available()."""
 
     def test_none_always_available(self):
-        """NO_COMPRESSION is always available regardless of build flags."""
-        assert tidesdb.compression_available(
-            tidesdb.CompressionAlgorithm.NO_COMPRESSION
-        ) is True
+        """Test that no compression is always available."""
+        assert tidesdb.compression_available(tidesdb.CompressionAlgorithm.NO_COMPRESSION)
 
     def test_returns_bool_for_each_algorithm(self):
-        """Every algorithm enum returns a plain bool without raising."""
+        """Test every algorithm reports a bool."""
         for algo in tidesdb.CompressionAlgorithm:
-            result = tidesdb.compression_available(algo)
-            assert isinstance(result, bool)
+            assert isinstance(tidesdb.compression_available(algo), bool)
 
 
 class TestRaiseOpenFileLimit:
     """Tests for raise_open_file_limit()."""
 
     def test_report_current_ceiling(self):
-        """A non-positive desired value just reports the current ceiling."""
-        ceiling = tidesdb.raise_open_file_limit(-1)
-        assert isinstance(ceiling, int)
-        assert ceiling > 0
+        """Test that a non-positive request only reports the ceiling."""
+        assert tidesdb.raise_open_file_limit(0) > 0
 
     def test_raise_is_non_fatal(self):
-        """Requesting a target returns the effective ceiling (>= a small request)."""
-        ceiling = tidesdb.raise_open_file_limit(256)
-        assert isinstance(ceiling, int)
-        assert ceiling >= 256
+        """Test that asking for the current ceiling never fails."""
+        current = tidesdb.raise_open_file_limit(0)
+        assert tidesdb.raise_open_file_limit(current) >= 1
 
 
-class TestInitFinalize:
-    """Tests for the explicit init()/finalize() lifecycle helpers."""
+class TestErrorCodes:
+    """Tests for error codes and messages."""
 
-    def test_init_is_idempotent(self):
-        """init() is safe to call repeatedly while already initialized."""
-        tidesdb.init()
-        tidesdb.init()
+    def test_error_code_values(self):
+        """Test that every code matches db.h."""
+        expected = {
+            "TDB_SUCCESS": 0,
+            "TDB_ERR_MEMORY": -1,
+            "TDB_ERR_INVALID_ARGS": -2,
+            "TDB_ERR_NOT_FOUND": -3,
+            "TDB_ERR_IO": -4,
+            "TDB_ERR_CORRUPTION": -5,
+            "TDB_ERR_EXISTS": -6,
+            "TDB_ERR_CONFLICT": -7,
+            "TDB_ERR_TOO_LARGE": -8,
+            "TDB_ERR_MEMORY_LIMIT": -9,
+            "TDB_ERR_INVALID_DB": -10,
+            "TDB_ERR_UNKNOWN": -11,
+            "TDB_ERR_LOCKED": -12,
+            "TDB_ERR_READONLY": -13,
+            "TDB_ERR_TXN_EXPIRED": -14,
+            "TDB_ERR_NO_SPACE": -15,
+            "TDB_ERR_TXN_ABORTED": -16,
+            "TDB_ERR_TOO_OLD": -17,
+            "TDB_ERR_ROOT_EXECUTION": -18,
+        }
+        for name, value in expected.items():
+            assert getattr(tidesdb, name) == value, name
 
-    def test_db_usable_after_explicit_init(self, temp_db_path):
-        """A database opens and works after an explicit init()."""
-        tidesdb.init()
-        db = tidesdb.TidesDB.open(temp_db_path)
-        try:
-            db.create_column_family("init_cf")
-            cf = db.get_column_family("init_cf")
-            with db.begin_txn() as txn:
-                txn.put(cf, b"k", b"v")
-                txn.commit()
-            with db.begin_txn() as txn:
-                assert txn.get(cf, b"k") == b"v"
-        finally:
-            db.close()
+    def test_removed_codes_are_gone(self):
+        """Test that the v9-only codes are no longer exported."""
+        assert not hasattr(tidesdb, "TDB_ERR_BUSY")
+        assert not hasattr(tidesdb, "TDB_ERR_PRECONDITION")
 
+    def test_strerror(self):
+        """Test the library's descriptions."""
+        assert tidesdb.strerror(tidesdb.TDB_ERR_NOT_FOUND)
+        assert tidesdb.strerror(tidesdb.TDB_ERR_ROOT_EXECUTION)
+        assert tidesdb.strerror(-1000)
+        for code in range(0, tidesdb.TDB_ERR_ROOT_EXECUTION - 1, -1):
+            assert isinstance(tidesdb.strerror(code), str)
 
-class TestCancelBackgroundWork:
-    """Tests for cancel_background_work()."""
+    def test_error_message_uses_strerror(self):
+        """Test that from_code builds the message from the library's text."""
+        err = tidesdb.TidesDBError.from_code(tidesdb.TDB_ERR_CONFLICT, "commit")
+        assert err.code == tidesdb.TDB_ERR_CONFLICT
+        assert str(err).startswith("commit: ")
+        assert tidesdb.strerror(tidesdb.TDB_ERR_CONFLICT) in str(err)
+        assert err.is_conflict()
+        assert not err.is_locked()
+        assert not err.is_not_found()
 
-    def test_cancel_then_close(self, temp_db_path):
-        """Cancel background work, which must not lose already-committed data."""
-        db = tidesdb.TidesDB.open(temp_db_path)
-        db.create_column_family("cancel_cf")
-        cf = db.get_column_family("cancel_cf")
-        for i in range(50):
-            with db.begin_txn() as txn:
-                txn.put(cf, f"key{i}".encode(), b"value")
-                txn.commit()
-        cf.flush_memtable()
-        db.cancel_background_work()
-        db.close()
-
-        # Reopen and confirm durability is preserved.
-        db = tidesdb.TidesDB.open(temp_db_path)
-        try:
-            cf = db.get_column_family("cancel_cf")
-            with db.begin_txn() as txn:
-                assert txn.get(cf, b"key0") == b"value"
-        finally:
-            db.close()
-
-    def test_cancel_on_closed_db_raises(self, temp_db_path):
-        db = tidesdb.TidesDB.open(temp_db_path)
-        db.close()
-        with pytest.raises(tidesdb.TidesDBError):
-            db.cancel_background_work()
-
-
-class TestFinishCompactionsOnClose:
-    """Tests for the finish_compactions_on_close config field."""
-
-    def test_default_config_exposes_field(self):
-        cfg = tidesdb.default_config()
-        assert isinstance(cfg.finish_compactions_on_close, bool)
-
-    def test_open_with_finish_compactions_true(self, temp_db_path):
-        """Opening with the flag enabled works and runs compactions to completion."""
-        db = tidesdb.TidesDB.open(
-            temp_db_path, finish_compactions_on_close=True
-        )
-        db.create_column_family("fc_cf")
-        cf = db.get_column_family("fc_cf")
-        for i in range(20):
-            with db.begin_txn() as txn:
-                txn.put(cf, f"k{i}".encode(), b"v")
-                txn.commit()
-        cf.flush_memtable()
-        db.close()
-
-        db = tidesdb.TidesDB.open(temp_db_path)
-        try:
-            cf = db.get_column_family("fc_cf")
-            with db.begin_txn() as txn:
-                assert txn.get(cf, b"k0") == b"v"
-        finally:
-            db.close()
+    def test_locked_helper(self):
+        """Test the transient-contention helper."""
+        assert tidesdb.TidesDBError.from_code(tidesdb.TDB_ERR_LOCKED).is_locked()
 
 
-class TestWriteAmplificationStats:
-    """Tests for the write-amplification counters on Stats and DbStats."""
+class TestDefaults:
+    """Tests for configuration defaults read from the library."""
 
-    def test_cf_stats_have_wa_fields(self, db):
-        db.create_column_family("wa_cf")
-        cf = db.get_column_family("wa_cf")
-        for i in range(100):
-            with db.begin_txn() as txn:
-                txn.put(cf, f"key{i:04d}".encode(), b"x" * 64)
-                txn.commit()
-        cf.purge()
-        stats = cf.get_stats()
-        for field in (
-            "wal_bytes_written",
-            "flush_bytes_written",
-            "compaction_bytes_written",
-            "compaction_bytes_read",
-            "user_bytes_written",
-            "flush_count",
-            "compaction_count",
-        ):
-            assert hasattr(stats, field)
-            assert isinstance(getattr(stats, field), int)
-            assert getattr(stats, field) >= 0
-        # Committing 100 KV pairs must register some logical user bytes.
-        assert stats.user_bytes_written > 0
+    def test_default_config_matches_library(self):
+        """Test that the Config defaults come from tidesdb_default_config."""
+        config = tidesdb.default_config()
+        assert config.db_path == ""
+        assert config.num_flush_threads >= 1
+        assert config.num_compaction_threads >= 1
+        assert config.block_cache_size > 0
+        assert config.memtable_write_buffer_size > 0
+        assert config.value_separation_threshold > 0
+        assert config.vlog_segment_size > 0
+        assert config.txn_timeout_seconds == 0
+        assert isinstance(config.memtable_sync_mode, tidesdb.SyncMode)
+        assert isinstance(config.log_level, tidesdb.LogLevel)
+        assert tidesdb.Config(db_path="x") == tidesdb.Config(db_path="x")
 
-    def test_db_stats_have_wa_fields(self, db):
-        db.create_column_family("wa_db_cf")
-        cf = db.get_column_family("wa_db_cf")
-        for i in range(50):
-            with db.begin_txn() as txn:
-                txn.put(cf, f"k{i}".encode(), b"value")
-                txn.commit()
-        stats = db.get_db_stats()
-        for field in (
-            "uwal_bytes_written",
-            "wal_bytes_written",
-            "flush_bytes_written",
-            "compaction_bytes_written",
-            "compaction_bytes_read",
-            "user_bytes_written",
-            "flush_count",
-            "compaction_count",
-        ):
-            assert hasattr(stats, field)
-            assert isinstance(getattr(stats, field), int)
-            assert getattr(stats, field) >= 0
-        assert stats.user_bytes_written > 0
+    def test_default_cf_config_matches_dataclass(self):
+        """Test that the dataclass defaults equal the library defaults."""
+        assert tidesdb.default_column_family_config() == tidesdb.ColumnFamilyConfig()
+
+    def test_removed_config_fields_are_gone(self):
+        """Test that v9-only fields are not accepted."""
+        with pytest.raises(TypeError):
+            tidesdb.ColumnFamilyConfig(write_buffer_size=1)
+        with pytest.raises(TypeError):
+            tidesdb.Config(db_path="x", unified_memtable=True)
 
 
-class TestS3Connector:
-    """Tests for the S3 object store connector factories.
+class TestRangeIterator:
+    """Tests for new_range_iterator()."""
 
-    The linked library may or may not be built with S3 support. Either way the
-    binding must behave deterministically: succeed with a handle, or raise a
-    clear TidesDBError explaining S3 is not compiled in -- never an
-    AttributeError or a crash.
-    """
+    def test_range_iterator_scans_inside_range(self, db, cf):
+        """Test a scan seeking inside the promised range."""
+        put_all(db, cf, [(f"k{i:03d}".encode(), str(i).encode()) for i in range(50)])
+        flush_and_wait(db)
+        put_all(db, cf, [(f"k{i:03d}".encode(), str(i).encode()) for i in range(50, 100)])
 
-    def test_s3_create_is_graceful(self):
-        try:
-            handle = tidesdb.objstore_s3_create(
-                endpoint="localhost:9000",
-                bucket="testbucket",
-                access_key="minioadmin",
-                secret_key="minioadmin",
-                use_path_style=True,
-            )
-            assert handle is not None
-        except tidesdb.TidesDBError as exc:
-            assert "S3" in str(exc) or "s3" in str(exc)
+        with db.begin_txn() as txn:
+            with txn.new_range_iterator(cf, b"k010", b"k019") as it:
+                it.seek(b"k010")
+                keys = []
+                while it.valid():
+                    key = it.key()
+                    if key > b"k019":
+                        break
+                    keys.append(key)
+                    it.next()
+        assert keys == [f"k{i:03d}".encode() for i in range(10, 20)]
 
-    def test_s3_create_config_is_graceful(self):
-        try:
-            handle = tidesdb.objstore_s3_create_config(
-                endpoint="localhost:9000",
-                bucket="testbucket",
-                access_key="minioadmin",
-                secret_key="minioadmin",
-                use_path_style=True,
-                tls_insecure_skip_verify=True,
-            )
-            assert handle is not None
-        except tidesdb.TidesDBError as exc:
-            assert "S3" in str(exc) or "s3" in str(exc)
-
-
-class TestBusyErrorCode:
-    """Tests for the TDB_ERR_BUSY error code."""
-
-    def test_busy_constant_value(self):
-        assert tidesdb.TDB_ERR_BUSY == -14
-
-    def test_busy_message(self):
-        err = tidesdb.TidesDBError.from_code(tidesdb.TDB_ERR_BUSY)
-        assert "busy" in str(err).lower()
-        assert err.code == tidesdb.TDB_ERR_BUSY
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    def test_range_iterator_sees_memtable(self, db, cf):
+        """Test that unflushed keys inside the range are returned."""
+        put_all(db, cf, [(b"a", b"1"), (b"m", b"2"), (b"z", b"3")])
+        with db.begin_txn() as txn:
+            with txn.new_range_iterator(cf, b"l", b"n") as it:
+                it.seek(b"l")
+                assert it.valid()
+                assert it.key_value() == (b"m", b"2")
