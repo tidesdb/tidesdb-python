@@ -175,6 +175,19 @@ def _check(result: int, context: str) -> None:
         raise TidesDBError.from_code(result, context)
 
 
+def _check_isolation(isolation: int, context: str) -> int:
+    """Refuse a level outside IsolationLevel as an invalid argument.
+
+    The library reports such a level as out of memory, so it is refused here
+    before it gets there.
+    """
+    if isinstance(isolation, bool) or not isinstance(isolation, int):
+        raise TidesDBError.from_code(TDB_ERR_INVALID_ARGS, context)
+    if isolation not in IsolationLevel._value2member_map_:
+        raise TidesDBError.from_code(TDB_ERR_INVALID_ARGS, context)
+    return int(isolation)
+
+
 def _as_bytes(data: bytes | bytearray | memoryview) -> bytes:
     """Accept any bytes-like object and return bytes."""
     if isinstance(data, bytes):
@@ -1384,7 +1397,8 @@ class Transaction:
         Args:
             isolation: New isolation level for the reset transaction
         """
-        result = _lib.tidesdb_txn_reset(self._handle(), int(isolation))
+        level = _check_isolation(isolation, "failed to reset transaction")
+        result = _lib.tidesdb_txn_reset(self._handle(), level)
         _check(result, "failed to reset transaction")
 
     def set_timeout(self, seconds: int) -> None:
@@ -1795,10 +1809,9 @@ class TidesDB:
 
     def begin_txn_with_isolation(self, isolation: IsolationLevel) -> Transaction:
         """Begin a new transaction at the specified isolation level."""
+        level = _check_isolation(isolation, "failed to begin transaction with isolation")
         txn_ptr = c_void_p()
-        result = _lib.tidesdb_txn_begin_with_isolation(
-            self._handle(), int(isolation), ctypes.byref(txn_ptr)
-        )
+        result = _lib.tidesdb_txn_begin_with_isolation(self._handle(), level, ctypes.byref(txn_ptr))
         _check(result, "failed to begin transaction with isolation")
         return Transaction(self, txn_ptr)
 

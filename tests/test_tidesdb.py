@@ -781,6 +781,25 @@ class TestTransactionReset:
                 txn.get(cf, b"key1")
             assert txn.get(cf, b"key2") == b"value2"
 
+    def test_isolation_outside_the_enum_is_invalid(self, db, cf):
+        """A level outside IsolationLevel is refused as an invalid argument."""
+        for level in (99, -1):
+            with pytest.raises(tidesdb.TidesDBError) as exc_info:
+                db.begin_txn_with_isolation(level)
+            assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
+
+        txn = db.begin_txn()
+        txn.put(cf, b"kept", b"v")
+        with pytest.raises(tidesdb.TidesDBError) as exc_info:
+            txn.reset(99)
+        assert exc_info.value.code == tidesdb.TDB_ERR_INVALID_ARGS
+        assert txn.state() == tidesdb.TxnState.ACTIVE
+        txn.commit()
+        txn.close()
+
+        with db.begin_txn() as txn:
+            assert txn.get(cf, b"kept") == b"v"
+
     def test_reset_with_different_isolation(self, db, cf):
         """Test resetting with a different isolation level."""
         txn = db.begin_txn()

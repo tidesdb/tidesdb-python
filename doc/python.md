@@ -13,7 +13,7 @@ If you want to download the source of this document, you can find it [here](http
 
 ## Getting Started
 
-The `tidesdb` package provides Python bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. The bindings are pure Python over `ctypes` and have no third-party runtime dependencies. This release (0.12.0) binds **TidesDB 10.3.0** and needs at least that version of the shared library.
+The `tidesdb` package provides Python bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. The bindings are pure Python over `ctypes` and have no third-party runtime dependencies. This release (0.12.1) binds **TidesDB 10.3.0** and needs at least that version of the shared library.
 
 ```python
 import tidesdb
@@ -382,7 +382,7 @@ for batch in batches:
 txn.close()
 ```
 
-`reset` discards the transaction's buffered state, committed or not, begins it again at a fresh snapshot and detaches every iterator still open under it. It saves the allocation of a new transaction.
+`reset` discards the transaction's buffered state, committed or not, begins it again at a fresh snapshot and detaches every iterator still open under it. It saves the allocation of a new transaction. A level outside `IsolationLevel` raises `TDB_ERR_INVALID_ARGS` and leaves the transaction as it was, and `begin_txn_with_isolation` refuses one the same way.
 
 #### Transaction State
 
