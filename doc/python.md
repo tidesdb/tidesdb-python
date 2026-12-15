@@ -382,7 +382,7 @@ for batch in batches:
 txn.close()
 ```
 
-`reset` discards the transaction's buffered state, committed or not, begins it again at a fresh snapshot and detaches every iterator still open under it. It saves the allocation of a new transaction.
+`reset` discards the transaction's buffered state, committed or not, begins it again at a fresh snapshot and detaches every iterator still open under it. It saves the allocation of a new transaction. A level outside `IsolationLevel` raises `TDB_ERR_INVALID_ARGS` and leaves the transaction as it was, and `begin_txn_with_isolation` refuses one the same way.
 
 #### Transaction State
 
