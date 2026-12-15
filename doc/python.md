@@ -13,7 +13,7 @@ If you want to download the source of this document, you can find it [here](http
 
 ## Getting Started
 
-The `tidesdb` package provides Python bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. The bindings are pure Python over `ctypes` and have no third-party runtime dependencies. This release (0.12.0) binds **TidesDB 10.3.0** and needs at least that version of the shared library.
+The `tidesdb` package provides Python bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. The bindings are pure Python over `ctypes` and have no third-party runtime dependencies. This release (0.12.1) binds **TidesDB 10.3.0** and needs at least that version of the shared library.
 
 ```python
 import tidesdb
